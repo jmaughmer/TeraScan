@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -81,6 +81,17 @@ def chain_map_mock():
     return Mock(return_value=REMOTE_CHAIN_MAP)
 
 
+def run_main(module):
+    """Invoke module.main() with its operator-facing stdout/stderr hidden from test output.
+
+    Tests that need to inspect the output wrap cosched.main() with their own
+    redirect_stdout/redirect_stderr instead of using this helper; the innermost
+    redirect wins.
+    """
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        module.main()
+
+
 class CoschedMainRoutingTests(unittest.TestCase):
     """Exercise CLI routing, fetch-source mapping, and push abort behavior."""
 
@@ -135,7 +146,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                 patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
             )
 
-            cosched.main()
+            run_main(cosched)
 
         clear_local.assert_not_called()
         push_local.assert_not_called()
@@ -204,7 +215,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
             stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
 
-            cosched.main()
+            run_main(cosched)
 
         self.assertEqual(
             schedule_n_channels.call_args[1]["channel_exclude_sats"],
@@ -265,7 +276,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                 patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
             )
 
-            cosched.main()
+            run_main(cosched)
 
         self.assertEqual(schedule_n_channels.call_args[1]["n_channels"], 2)
         clear_local.assert_called_once_with()
@@ -328,7 +339,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                 patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
             )
 
-            cosched.main()
+            run_main(cosched)
 
         # c[0] is the positional-args tuple; call.args needs Python 3.8+.
         labels = [c[0][0] for c in write_raw.call_args_list]
@@ -382,7 +393,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                 patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
             )
 
-            cosched.main()
+            run_main(cosched)
 
         self.assertEqual(schedule_n_channels.call_args[1]["n_channels"], 2)
         clear_local.assert_called_once_with()
@@ -426,7 +437,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             )
 
             with self.assertRaises(SystemExit) as exc:
-                cosched.main()
+                run_main(cosched)
 
         self.assertEqual(exc.exception.code, 1)
         clear_local.assert_called_once_with()
@@ -470,7 +481,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             )
 
             with self.assertRaises(SystemExit) as exc:
-                cosched.main()
+                run_main(cosched)
 
         self.assertEqual(exc.exception.code, 1)
         clear_local.assert_called_once_with()
@@ -487,7 +498,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                         patch.object(sys, "argv", ["cosched.py", "--fetch", flag, "-1"])
                     )
                     with self.assertRaises(SystemExit) as exc:
-                        cosched.main()
+                        run_main(cosched)
                     self.assertEqual(exc.exception.code, 2)
 
     def test_sat_priority_arg_validation_rejected(self):
@@ -499,7 +510,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                         patch.object(sys, "argv", ["cosched.py", "--fetch", "--sat-priority", entry])
                     )
                     with self.assertRaises(SystemExit) as exc:
-                        cosched.main()
+                        run_main(cosched)
                     self.assertEqual(exc.exception.code, 2)
 
     def test_nonpositive_timeout_and_ssh_params_rejected(self):
@@ -517,7 +528,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                             patch.object(sys, "argv", ["cosched.py", "--fetch", flag, value])
                         )
                         with self.assertRaises(SystemExit) as exc:
-                            cosched.main()
+                            run_main(cosched)
                         self.assertEqual(exc.exception.code, 2)
 
     def test_fetch_mode_exits_when_all_fetches_fail(self):
@@ -546,7 +557,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
 
             with self.assertRaises(SystemExit) as exc:
-                cosched.main()
+                run_main(cosched)
 
         self.assertEqual(exc.exception.code, 1)
         schedule_n_channels.assert_not_called()
@@ -586,7 +597,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                 patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
             )
 
-            cosched.main()
+            run_main(cosched)
 
         self.assertEqual(schedule_n_channels.call_args[1]["n_channels"], 3)
         self.assertEqual(write_schedule.call_count, 4)
@@ -620,7 +631,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
             push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
 
-            cosched.main()
+            run_main(cosched)
 
         self.assertEqual(scheduled.pri, 2)
         push_local.assert_called_once_with([scheduled])
@@ -669,7 +680,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
             stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
 
-            cosched.main()
+            run_main(cosched)
 
         command = run_mock.call_args[0][0][2]
         self.assertIn(cosched.LISTSCHED, command)
@@ -717,7 +728,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
             stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
 
-            cosched.main()
+            run_main(cosched)
 
         channel_writes = [c for c in write_schedule.call_args_list if c[0][0] != "/tmp/cosched_not_scheduled"]
         self.assertEqual(channel_writes, [call("remote.out", ["remote-a-pass"])])
@@ -766,7 +777,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
             stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
 
-            cosched.main()
+            run_main(cosched)
 
         channel_writes = [
             (Path(c[0][0]).name, c[0][1])
@@ -819,7 +830,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
                 patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
             )
 
-            cosched.main()
+            run_main(cosched)
 
         self.assertEqual(fetch_chain_map.call_args_list, [call("remote-a"), call("remote-b")])
         self.assertEqual(
@@ -870,7 +881,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
             )
 
             with self.assertRaises(SystemExit) as exc:
-                cosched.main()
+                run_main(cosched)
 
         self.assertEqual(exc.exception.code, 1)
         clear_local.assert_not_called()
@@ -1275,7 +1286,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
             stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
 
-            cosched.main()
+            run_main(cosched)
 
         self.assertEqual(cosched.remote_batch_timeout(2), cosched.TIMEOUT_SECS + 60)
 
@@ -1384,6 +1395,285 @@ class CoschedRemoteBatchScriptTests(unittest.TestCase):
 
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(len(calls), 2)
+
+
+class CoschedCliGuardTests(unittest.TestCase):
+    """CLI acceptance rules and clean failure paths added after code review."""
+
+    def test_duration_over_99_minutes_is_parsed(self):
+        # Regression: the duration regex capped minutes at 2 digits, silently
+        # dropping passes of 100 minutes or longer without even reporting them
+        # unscheduled.
+        cosched = load_cosched_module()
+        line = cosched.format_output_line(
+            1, "sched", 3, "metop-3", "ahrpt", datetime(2099, 1, 1, 19, 8, 50), 6000
+        )
+        content = cosched.HEADER + "\n" + line + "\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "long.sched"
+            path.write_text(content, encoding="utf-8")
+            passes = cosched.parse_schedule(str(path))
+        self.assertEqual(len(passes), 1)
+        self.assertEqual(passes[0].dur_s, 6000)
+
+    def test_unrecognized_lines_are_reported(self):
+        cosched = load_cosched_module()
+        valid = cosched.format_output_line(
+            1, "sched", 3, "metop-3", "ahrpt", datetime(2099, 1, 1, 19, 8, 50), 770
+        )
+        content = cosched.HEADER + "\n" + valid + "\ngarbage that matches nothing\n"
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "mixed.sched"
+            path.write_text(content, encoding="utf-8")
+            with redirect_stderr(err):
+                passes = cosched.parse_schedule(str(path))
+        self.assertEqual(len(passes), 1)
+        self.assertIn("skipped 1 unrecognized line", err.getvalue())
+
+    def test_missing_input_file_exits_cleanly(self):
+        # Regression: an unreadable input file raised FileNotFoundError all the
+        # way out of main(); the docs promise exit 1 with a clean message.
+        cosched = load_cosched_module()
+        err = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(sys, "argv", ["cosched.py", "/definitely/missing.sched"])
+            )
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(err))
+            with self.assertRaises(SystemExit) as exc:
+                cosched.main()
+        self.assertEqual(exc.exception.code, 1)
+        self.assertIn("cannot read input file", err.getvalue())
+
+    def test_fetch_with_positional_inputs_rejected(self):
+        # Regression: positional inputs were silently ignored in fetch mode.
+        cosched = load_cosched_module()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sys, "argv", ["cosched.py", "--fetch", "in.sched"]))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            with self.assertRaises(SystemExit) as exc:
+                cosched.main()
+        self.assertEqual(exc.exception.code, 2)
+
+    def test_max_start_delay_below_ten_rejected(self):
+        # Start times are ceiled to 10-second boundaries, so a cap below 10 s
+        # can never place an unaligned pass; reject it instead of scheduling 0.
+        cosched = load_cosched_module()
+        for value in ["0", "5"]:
+            with self.subTest(value=value):
+                with ExitStack() as stack:
+                    stack.enter_context(
+                        patch.object(sys, "argv", ["cosched.py", "--fetch", "--max-start-delay", value])
+                    )
+                    stack.enter_context(redirect_stderr(io.StringIO()))
+                    with self.assertRaises(SystemExit) as exc:
+                        cosched.main()
+                self.assertEqual(exc.exception.code, 2)
+
+    def test_extra_out_values_warn(self):
+        cosched = load_cosched_module()
+        err = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(sys, "argv", ["cosched.py", "input1.sched", "--out", "a.out", "--out", "b.out"])
+            )
+            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
+            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
+            stack.enter_context(patch.object(cosched, "schedule_n_channels", Mock(return_value=([[]], []))))
+            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(err))
+            cosched.main()
+        self.assertIn("no matching channel and will be ignored", err.getvalue())
+
+    def test_empty_channel_is_never_pushed(self):
+        # Regression: a channel with no passes still ran clearsched, emptying
+        # the station and loading nothing back.
+        cosched = load_cosched_module()
+        clear_local = Mock()
+        push_local = Mock()
+        out = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sys, "argv", ["cosched.py", "input1.sched"]))
+            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
+            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
+            stack.enter_context(patch.object(cosched, "schedule_n_channels", Mock(return_value=([[]], []))))
+            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
+            stack.enter_context(patch.object(cosched, "clear_tschedule", clear_local))
+            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", push_local))
+            stack.enter_context(redirect_stdout(out))
+            cosched.main()
+        clear_local.assert_not_called()
+        push_local.assert_not_called()
+        self.assertIn("has no passes; not pushing", out.getvalue())
+
+    def test_dry_run_prints_plan_without_touching_stations(self):
+        cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="metop-3")
+        clear_local = Mock()
+        push_local = Mock()
+        out = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sys, "argv", ["cosched.py", "input1.sched", "--dry-run"]))
+            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
+            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
+            stack.enter_context(
+                patch.object(cosched, "schedule_n_channels", Mock(return_value=([[scheduled]], [])))
+            )
+            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
+            stack.enter_context(patch.object(cosched, "clear_tschedule", clear_local))
+            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", push_local))
+            stack.enter_context(redirect_stdout(out))
+            cosched.main()
+        clear_local.assert_not_called()
+        push_local.assert_not_called()
+        plan = out.getvalue()
+        self.assertIn("DRY RUN channel 1", plan)
+        self.assertIn("satellite=metop-3", plan)
+
+    def test_chain_map_only_fetched_for_nonempty_remote_channels(self):
+        # Regression: every remote host's system.config was read (and an
+        # unreachable host aborted the run) even when its channel had no passes.
+        cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
+        fetch_chain_map = chain_map_mock()
+        clear_remote = Mock()
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "cosched.py",
+                        "input1.sched",
+                        "input2.sched",
+                        "input3.sched",
+                        "--remote-host",
+                        "remote-a",
+                        "--remote-host",
+                        "remote-b",
+                    ],
+                )
+            )
+            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
+            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
+            stack.enter_context(
+                patch.object(cosched, "schedule_n_channels", Mock(return_value=([[], [scheduled], []], [])))
+            )
+            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
+            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", fetch_chain_map))
+            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
+            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
+            stack.enter_context(patch.object(cosched, "clear_remote_tschedule", clear_remote))
+            stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            cosched.main()
+        self.assertEqual(fetch_chain_map.call_args_list, [call("remote-a")])
+        clear_remote.assert_called_once_with("remote-a")
+
+    def test_dry_run_survives_unreachable_remote_chain_map(self):
+        cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
+        push_remote = Mock()
+        clear_remote = Mock()
+        out = io.StringIO()
+        err = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "cosched.py",
+                        "input1.sched",
+                        "input2.sched",
+                        "--remote-host",
+                        "remote-a",
+                        "--dry-run",
+                    ],
+                )
+            )
+            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
+            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
+            stack.enter_context(
+                patch.object(cosched, "schedule_n_channels", Mock(return_value=([[scheduled], [scheduled]], [])))
+            )
+            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
+            stack.enter_context(
+                patch.object(
+                    cosched,
+                    "fetch_remote_telemetry_chain_map",
+                    Mock(side_effect=RuntimeError("ssh to remote-a failed (exit 255)")),
+                )
+            )
+            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
+            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
+            stack.enter_context(patch.object(cosched, "clear_remote_tschedule", clear_remote))
+            stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", push_remote))
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(err))
+            cosched.main()
+        self.assertIn("dry run", err.getvalue())
+        clear_remote.assert_not_called()
+        push_remote.assert_not_called()
+
+
+class CoschedWriteSafetyTests(unittest.TestCase):
+    """Output writers must not follow pre-created symlinks at predictable paths."""
+
+    def test_write_schedule_refuses_symlink(self):
+        cosched = load_cosched_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "target"
+            target.write_text("original", encoding="utf-8")
+            link = Path(tmpdir) / "link"
+            try:
+                link.symlink_to(target)
+            except NotImplementedError:
+                self.skipTest("symlinks are not supported here")
+            with self.assertRaises(RuntimeError) as exc:
+                cosched.write_schedule(str(link), [])
+            self.assertIn("symlink", str(exc.exception))
+            self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_write_raw_schedule_refuses_symlink(self):
+        cosched = load_cosched_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "target"
+            target.write_text("original", encoding="utf-8")
+            link = Path(tmpdir) / "local_station.sched"
+            try:
+                link.symlink_to(target)
+            except NotImplementedError:
+                self.skipTest("symlinks are not supported here")
+            with patch.object(cosched, "SCHED_DIR", tmpdir):
+                with self.assertRaises(RuntimeError):
+                    cosched.write_raw_schedule("local_station", "payload")
+            self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_get_telemetry_chain_map_is_lazy_and_cached(self):
+        # The chain map must not be read at import time, and must be loaded once.
+        cosched = load_cosched_module()
+        loader = Mock(return_value={"ahrpt": 9})
+        with patch.object(cosched, "load_telemetry_chain_map", loader):
+            first = cosched.get_telemetry_chain_map()
+            second = cosched.get_telemetry_chain_map()
+        loader.assert_called_once_with()
+        self.assertIs(first, second)
+        self.assertEqual(cosched.telemetry_to_chain("AHRPT"), 9)
+
+    def test_describe_push_plan_orders_skips_and_uses_chain_map(self):
+        cosched = load_cosched_module()
+        late = make_pass(cosched, datetime(2099, 1, 1, 12, 20, 0), 120, 1, sat="late")
+        zero = make_pass(cosched, datetime(2099, 1, 1, 12, 10, 0), 0, 2, sat="zero")
+        early = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 3, sat="early")
+        lines = cosched.describe_push_plan([late, zero, early], chain_map={"ahrpt": 7})
+        self.assertEqual(len(lines), 2)
+        self.assertIn("satellite=early", lines[0])
+        self.assertIn("chain=7", lines[0])
+        self.assertIn("satellite=late", lines[1])
 
 
 if __name__ == "__main__":

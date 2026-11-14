@@ -1,0 +1,13 @@
+# Normalize line endings on commit; checkout per-type.
+# The shell scripts and everything running on the Linux ground stations must
+# keep LF: bash treats a stray CR as part of the command.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.md text
+*.sched text eol=lf
+
+# Binary
+*.png binary
+*.jpg binary
+*.gif binary

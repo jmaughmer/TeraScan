@@ -52,6 +52,8 @@ The hostname component is derived from the host string by stripping any `user@` 
 
 Existing files are overwritten. If the remote label works out to the same name as the local hostname (for example, `--remote ops@antenna1` run on `antenna1`), the remote schedule overwrites the local one.
 
+Because the `/tmp` file names are predictable from the host string, an existing **symlink at a target path is never followed**: the script refuses with `refusing to write through symlink: <path>` so another user on a shared station cannot redirect the write. New files are created with a `0o077` umask (owner read/write only), since schedules are operational data.
+
 ## Examples
 
 ### Local schedule only
@@ -90,5 +92,6 @@ This is `cosched.py` file mode: `resched` is not run first. To fetch and co-sche
 | `ssh not found on PATH` | OpenSSH client unavailable |
 | `ssh to <host> timed out after 120s` | SSH connection or remote command timed out |
 | `ssh to <host> failed (exit N): <stderr>` | Remote command exited non-zero |
+| `refusing to write through symlink: <path>` | The output path already exists as a symlink (see [Output files](#output-files)) |
 
 Errors are printed to `stderr`. When one invocation fails the other still runs; the script exits `1` if any failure occurred.

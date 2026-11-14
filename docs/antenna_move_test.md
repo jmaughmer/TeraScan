@@ -32,7 +32,9 @@ antenna_move_test.sh [OPTIONS]
 | `--el-start <int>` | `0` | Starting elevation in tenths of a degree (0–900) |
 | `--el-end <int>` | `0` | Ending elevation in tenths of a degree (0–900) |
 | `--el-step <int>` | `0` | Elevation increment between steps in tenths of a degree (required > 0 when el-start ≠ el-end) |
-| `--position-timeout <int>` | `120` | Maximum seconds to wait for the antenna to reach each target position |
+| `--position-timeout <int>` | `120` | Maximum seconds to wait for the antenna to reach each target position (wall-clock; see [Behavior](#behavior)) |
+| `--tolerance <int>` | `20` | Settling tolerance in tenths of a degree, applied to both axes (default 20 = ±2.0°) |
+| `--skip-on-timeout` | off | Warn and continue instead of aborting when a position is not reached in time; the affected CSV row is skipped |
 | `-o, --csv-output <path>` | `~/antenna_move_test_output_<STAMP>.csv` | Path for the CSV output file |
 | `-h, --help` | | Print help and exit |
 
@@ -74,7 +76,7 @@ Written to `~/logs/antenna_move_test-<STAMP>.log`. All `f_log` messages (includi
    - Elevation is stepped **up** when `EL_START < EL_END`, **down** otherwise.
    - Each sweep visits the start value, then every step up to and including the end value. If the range is not a multiple of the step, the last position is the last step before the end value. For example, `--az-start 0 --az-end 3600 --az-step 70` stops at 3570.
    - In a 2-D sweep, every elevation row restarts at `AZ_START`, so the antenna slews back across the whole azimuth range between rows. Allow for that slew in `--position-timeout`.
-6. **Position check** – After each azimuth command the script waits for the antenna to settle within tolerance (±2.0°; the azimuth check handles the 0°/360° wrap), then reads back the actual position and AGC level and appends a row to the CSV. If the antenna does not settle within `--position-timeout` seconds the script aborts. The timeout counts one-second polls, and each poll also runs `ac`, so the real wait can be somewhat longer.
+6. **Position check** – After each azimuth command the script waits for the antenna to settle within `--tolerance` tenths of a degree on both axes (default ±2.0°; the azimuth check handles the 0°/360° wrap), then reads back the actual position and AGC level and appends a row to the CSV. The wait is bounded by `--position-timeout` seconds of wall-clock time (it counts the actual elapsed time, not just the one-second polls, so a slow `ac` call shortens the number of attempts rather than extending the deadline). If the antenna does not settle in time the script aborts, unless `--skip-on-timeout` was given: then it logs a warning, skips the CSV row for that azimuth, and continues with the next one.
 
 ## Safety notes
 
@@ -120,7 +122,7 @@ Written to `~/logs/antenna_move_test-<STAMP>.log`. All `f_log` messages (includi
 
 ## Error handling
 
-The script uses `set -o errexit` and `set -o pipefail`, so any unexpected command failure will abort execution immediately. The `die` helper prints an `ERROR:`-prefixed message to the terminal's `stderr` before exiting with status 1. Errors raised after logging starts (everything except option-parsing errors such as `Missing value for <opt>`) are also recorded in the log file.
+The script uses `set -o errexit`, `set -o pipefail` and `set -o nounset`, so any unexpected command failure or reference to an unset variable will abort execution immediately. The `die` helper prints an `ERROR:`-prefixed message to the terminal's `stderr` before exiting with status 1. Errors raised after logging starts (everything except option-parsing errors such as `Missing value for <opt>`) are also recorded in the log file.
 
 Common error messages:
 
@@ -132,7 +134,8 @@ Common error messages:
 | `AZ_START and AZ_END must be different` | Both values are identical; no movement would occur |
 | `AZ_STEP must be greater than 0` | Zero or negative step would cause an infinite loop |
 | `EL_STEP must be greater than 0 when EL_START and EL_END differ` | Elevation range specified but no step size given |
-| `Antenna did not reach target position within <N>s` | The antenna failed to settle within the `--position-timeout` window |
+| `Antenna did not reach target position within <N>s` | The antenna failed to settle within the `--position-timeout` window; with `--skip-on-timeout` this is logged as a warning instead and the CSV row for that azimuth is skipped |
+| `TOLERANCE must be an integer` | `--tolerance` was not a non-negative integer (tenths of a degree) |
 | `Missing value for <opt>` | An option flag was provided without a following value |
 | `Unknown option: <opt>` | An unrecognized option was given |
 

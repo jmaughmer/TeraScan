@@ -1,6 +1,7 @@
 #!/bin/bash
 set -o errexit
 set -o pipefail
+set -o nounset
 
 ## Variables ##
 # Timestamp for log and output files
@@ -16,6 +17,7 @@ DEFAULT_EL_START=0
 DEFAULT_EL_END=0
 DEFAULT_EL_STEP=0
 DEFAULT_POSITION_TIMEOUT=120
+DEFAULT_TOLERANCE=20
 DEFAULT_CSV_OUTPUT="${HOME}/antenna_move_test_output_${STAMP}.csv"
 
 # Initialize with defaults (so validation/parsing never sees empty values)
@@ -28,10 +30,21 @@ EL_START="$DEFAULT_EL_START"
 EL_END="$DEFAULT_EL_END"
 EL_STEP="$DEFAULT_EL_STEP"
 POSITION_TIMEOUT="$DEFAULT_POSITION_TIMEOUT"
+TOLERANCE="$DEFAULT_TOLERANCE"
 CSV_OUTPUT="$DEFAULT_CSV_OUTPUT"
 
 # Set to 1 once stdout/stderr are redirected to the log file (see Logging).
 LOG_REDIRECTED=0
+
+# Current step's target position (set before each check_test_position call).
+AZ_TEST_START="$AZ_START"
+EL_TEST_START="$EL_START"
+
+# Result of the last check_test_position call (1 = antenna settled).
+POSITION_SETTLED=0
+
+# Set to 1 by --skip-on-timeout: warn and continue instead of aborting.
+SKIP_ON_TIMEOUT=0
 
 die() {
   echo "ERROR: $*" >&2
@@ -108,6 +121,15 @@ while [[ $# -gt 0 ]]; do
       POSITION_TIMEOUT="$2"
       shift 2
       ;;
+    --tolerance)
+      require_arg "$1" "${2-}"
+      TOLERANCE="$2"
+      shift 2
+      ;;
+    --skip-on-timeout)
+      SKIP_ON_TIMEOUT=1
+      shift
+      ;;
     -h|--help)
       echo "Usage: $0 [OPTIONS]"
       echo "Options:"
@@ -121,6 +143,8 @@ while [[ $# -gt 0 ]]; do
       echo "      --el-end           Elevation end, 0-900 (default: $DEFAULT_EL_END)"
       echo "      --el-step          Elevation step, > 0 if start != end (default: $DEFAULT_EL_STEP)"
       echo "      --position-timeout Seconds to wait for each position (default: $DEFAULT_POSITION_TIMEOUT)"
+      echo "      --tolerance        Settling tolerance in tenths of a degree, both axes (default: $DEFAULT_TOLERANCE)"
+      echo "      --skip-on-timeout  Warn and continue instead of aborting when a position is not reached"
       echo "  -h, --help             Show this help message"
       echo "Azimuth and elevation values are in tenths of a degree (900 = 90.0 degrees)."
       exit 0
@@ -193,6 +217,8 @@ is_uint "$POSITION_TIMEOUT" || die "POSITION_TIMEOUT must be an integer"
 if (( POSITION_TIMEOUT <= 0 )); then
   die "POSITION_TIMEOUT must be greater than 0"
 fi
+
+is_uint "$TOLERANCE" || die "TOLERANCE must be an integer"
 ## End Input Validation ##
 
 ## Functions ##
@@ -226,10 +252,13 @@ check_current_position () {
 }
 
 check_test_position () {
-  local elapsed=0
-  while (( elapsed < POSITION_TIMEOUT )); do
+  # Waits until the antenna is within TOLERANCE tenths of the target position
+  # (AZ_TEST_START / EL_TEST_START). POSITION_SETTLED is set to 1 on success.
+  # On timeout the script aborts, or warns and continues with --skip-on-timeout.
+  POSITION_SETTLED=0
+  local deadline=$(( SECONDS + POSITION_TIMEOUT ))
+  while (( SECONDS < deadline )); do
     sleep 1
-    elapsed=$(( elapsed + 1 ))
 
     local POS AZ EL
     POS=$(ac "$TELEMETRY_CHAIN" P || true)
@@ -265,12 +294,18 @@ check_test_position () {
     f_log "Differences - Az: $AZ_DIFF tenths, El: $EL_DIFF tenths"
 
     # Check if within tolerance
-    if (( AZ_DIFF <= 20 && EL_DIFF <= 20 )); then
+    if (( AZ_DIFF <= TOLERANCE && EL_DIFF <= TOLERANCE )); then
       f_log "Antenna is in position within tolerance"
+      POSITION_SETTLED=1
       return 0
     fi
   done
-  die "Antenna did not reach target position within ${POSITION_TIMEOUT}s (Az diff: ${AZ_DIFF:-?} tenths, El diff: ${EL_DIFF:-?} tenths)"
+  local MSG="Antenna did not reach target position within ${POSITION_TIMEOUT}s (Az diff: ${AZ_DIFF:-?} tenths, El diff: ${EL_DIFF:-?} tenths)"
+  if (( SKIP_ON_TIMEOUT )); then
+    f_log "WARNING: $MSG; continuing (--skip-on-timeout)"
+    return 0
+  fi
+  die "$MSG"
 }
 
 configure_downconverter () {
@@ -294,11 +329,15 @@ test_azimuth_movement () {
       ac "$TELEMETRY_CHAIN" "A$i" | tee /dev/fd/3
       f_log "Waiting for antenna to settle"
       check_test_position
-      check_current_position
-      if [[ -z "${CUR_AZ:-}" || -z "${CUR_EL:-}" ]]; then
-        f_log "WARNING: Could not parse position; skipping CSV row for azimuth $i"
+      if (( ! POSITION_SETTLED )); then
+        f_log "WARNING: position not reached; skipping CSV row for azimuth $i"
       else
-        echo "$(date -u +'%FT%TZ'),$i,$EL_TEST_START,$(to_tenths "$CUR_AZ"),$(to_tenths "$CUR_EL"),${AGC_LEVEL:-}" >> "$CSV_OUTPUT"
+        check_current_position
+        if [[ -z "${CUR_AZ:-}" || -z "${CUR_EL:-}" ]]; then
+          f_log "WARNING: Could not parse position; skipping CSV row for azimuth $i"
+        else
+          echo "$(date -u +'%FT%TZ'),$i,$EL_TEST_START,$(to_tenths "$CUR_AZ"),$(to_tenths "$CUR_EL"),${AGC_LEVEL:-}" >> "$CSV_OUTPUT"
+        fi
       fi
       i=$(( i + AZ_STEP ))
     done
@@ -311,11 +350,15 @@ test_azimuth_movement () {
       ac "$TELEMETRY_CHAIN" "A$i" | tee /dev/fd/3
       f_log "Waiting for antenna to settle"
       check_test_position
-      check_current_position
-      if [[ -z "${CUR_AZ:-}" || -z "${CUR_EL:-}" ]]; then
-        f_log "WARNING: Could not parse position; skipping CSV row for azimuth $i"
+      if (( ! POSITION_SETTLED )); then
+        f_log "WARNING: position not reached; skipping CSV row for azimuth $i"
       else
-        echo "$(date -u +'%FT%TZ'),$i,$EL_TEST_START,$(to_tenths "$CUR_AZ"),$(to_tenths "$CUR_EL"),${AGC_LEVEL:-}" >> "$CSV_OUTPUT"
+        check_current_position
+        if [[ -z "${CUR_AZ:-}" || -z "${CUR_EL:-}" ]]; then
+          f_log "WARNING: Could not parse position; skipping CSV row for azimuth $i"
+        else
+          echo "$(date -u +'%FT%TZ'),$i,$EL_TEST_START,$(to_tenths "$CUR_AZ"),$(to_tenths "$CUR_EL"),${AGC_LEVEL:-}" >> "$CSV_OUTPUT"
+        fi
       fi
       i=$(( i - AZ_STEP ))
     done

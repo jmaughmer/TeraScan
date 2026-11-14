@@ -54,7 +54,7 @@ Usage (file mode):
         [--remote-batch-secs-per-pass 10] \
         [--remote-host user@host] [--remote-host user@host2] ... \
         [--exclude-sat SAT] [--local-exclude-sat SAT] [--remote-exclude-sat SAT] ... \
-        [--sat-priority SAT=PRIORITY] ...
+        [--sat-priority SAT=PRIORITY] ... [--dry-run]
 
 Satellite exclusion:
 - --exclude-sat SAT        Exclude a satellite from ALL channels (repeat for multiple).
@@ -96,12 +96,17 @@ In both modes:
 - In fetch mode, each successfully fetched channel is pushed back to the source it was
     fetched from, so partial fetch failures do not remap remote channels onto the wrong
     targets.
+- clearsched/mansched failures abort the run immediately so later channels are not
+    modified after a failed push step.
+- A channel whose schedule ends up empty is never pushed: clearsched and mansched
+    are skipped and that station keeps its existing schedule. Use --dry-run to write
+    the output files and print the clearsched/mansched plan without touching any
+    station (remote chain maps are still attempted best-effort, without aborting).
 - Telemetry is mapped to chain numbers per station: the local channel uses the local
     system.config, and each remote channel uses that remote host's own system.config,
     read over SSH before any schedule is changed. If a remote host cannot be reached at
-    that point, the run aborts without clearing any station.
-- clearsched/mansched failures abort the run immediately so later channels are not
-    modified after a failed push step.
+    that point, the run aborts without clearing any station. Hosts whose channel has no
+    passes to load are not contacted at all.
 - Passes that could not be placed on any channel (past passes, or passes blocked by gap/trim
     constraints on all channels, or passes reduced to zero duration by flooring/trim) are
     written to /tmp/cosched_not_scheduled in the same
@@ -210,7 +215,21 @@ def load_telemetry_chain_map(path=SYSTEM_CONFIG, default=None):
         return default
 
 
-TELEMETRY_CHAIN_MAP = load_telemetry_chain_map()
+_TELEMETRY_CHAIN_MAP = None  # type: Optional[Dict[str, int]]
+
+
+def get_telemetry_chain_map():
+    # type: () -> Dict[str, int]
+    """Return the local telemetry -> chain map, loading it from system.config on first use.
+
+    Loaded lazily (not at import) so importing this module never touches the
+    filesystem; --help and the unit tests stay side-effect free.
+    """
+    global _TELEMETRY_CHAIN_MAP
+    if _TELEMETRY_CHAIN_MAP is None:
+        _TELEMETRY_CHAIN_MAP = load_telemetry_chain_map()
+    return _TELEMETRY_CHAIN_MAP
+
 
 class Pass:
     def __init__(
@@ -257,7 +276,7 @@ _LINE_RE = re.compile(
     r"(?P<date>\d{4}/\d{2}/\d{2})\s+"
     r"(?P<doy>\d{1,3})\s+"
     r"(?P<time>\d{2}:\d{2}:\d{2})\s+"
-    r"(?P<dur>\d{1,2}:\d{2})"
+    r"(?P<dur>\d{1,3}:\d{2})"
 )
 
 
@@ -403,12 +422,14 @@ def parse_schedule(path: str) -> List[Pass]:
         A list of Pass instances parsed from the file.
     """
     passes = []  # type: List[Pass]
+    skipped = 0
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             m = _LINE_RE.search(line)
             if not m:
+                skipped += 1
                 continue
             idx = int(m.group("idx"))
             state = m.group("state")
@@ -422,6 +443,8 @@ def parse_schedule(path: str) -> List[Pass]:
             start = datetime.strptime(f"{date_str} {time_str}", "%Y/%m/%d %H:%M:%S")
             dur_s = parse_duration_to_seconds(dur_str)
             passes.append(Pass(idx, state, pri, sat, telem, date_str, doy, time_str, dur_str, start, dur_s))
+    if skipped:
+        print("WARNING: skipped {} unrecognized line(s) in {}".format(skipped, path), file=sys.stderr)
     return passes
 
 
@@ -868,6 +891,18 @@ def schedule_n_channels(
     return ch, unscheduled
 
 
+def _open_for_write(path: str):
+    """Open path for writing, refusing to follow a pre-existing symlink.
+
+    Several paths this tool writes have predictable names (/tmp/*.sched,
+    /tmp/cosched_not_scheduled, default cosched_out_N), so on shared stations
+    a pre-created symlink must not be able to redirect a write elsewhere.
+    """
+    if os.path.islink(path):
+        raise RuntimeError("refusing to write through symlink: {}".format(path))
+    return open(path, "w", encoding="utf-8")
+
+
 def write_schedule(path: str, passes: List[Pass]) -> None:
     """Write a scheduling file to the given path.
 
@@ -888,7 +923,7 @@ def write_schedule(path: str, passes: List[Pass]) -> None:
         dt = p.out_start or p.start
         dur_s = p.out_dur_s if p.out_dur_s is not None else p.dur_s
         lines.append(format_output_line(i, p.state, p.pri, p.sat, p.telem, dt, dur_s))
-    with open(path, "w", encoding="utf-8") as f:
+    with _open_for_write(path) as f:
         f.write("\n".join(lines).rstrip() + "\n")
 
 
@@ -992,7 +1027,7 @@ def telemetry_to_chain(telem: str, chain_map: Optional[Dict[str, int]] = None) -
     Unknown telemetry falls back to DEFAULT_CHAIN and prints a warning to stderr.
     """
     if chain_map is None:
-        chain_map = TELEMETRY_CHAIN_MAP
+        chain_map = get_telemetry_chain_map()
     key = (telem or "").strip().lower()
     if key not in chain_map:
         print(
@@ -1216,6 +1251,19 @@ def push_schedule_to_remote_mansched(
         )
 
 
+def describe_push_plan(passes: List[Pass], chain_map: Optional[Dict[str, int]] = None) -> List[str]:
+    """Return the mansched command lines a push would run, in push order (for --dry-run)."""
+    lines = []  # type: List[str]
+    ordered = sorted(passes, key=lambda x: x.out_start or x.start)
+    for p in ordered:
+        dur_s = p.out_dur_s if p.out_dur_s is not None else p.dur_s
+        if dur_s <= 0:
+            continue
+        args = ["/opt/terascan/bin/mansched"] + build_mansched_args(p, None, chain_map)
+        lines.append(" ".join(shlex.quote(t) for t in args))
+    return lines
+
+
 def default_output_paths(input1: str, n: int) -> List[str]:
     """Return n default output paths (cosched_out_1 .. cosched_out_N) next to input1."""
     base_dir = os.path.dirname(os.path.abspath(input1))
@@ -1343,7 +1391,7 @@ def write_raw_schedule(label: str, content: str) -> str:
     if not safe_label:
         raise ValueError("label must contain at least one valid character")
     path = os.path.join(SCHED_DIR, "{}.sched".format(safe_label))
-    with open(path, "w", encoding="utf-8") as f:
+    with _open_for_write(path) as f:
         f.write(content)
     return path
 
@@ -1395,7 +1443,7 @@ def main():
     )
     ap.add_argument("--gap", type=int, default=190, help="Minimum gap in seconds between passes on a channel (default: 190)")
     ap.add_argument("--max-trim", type=int, default=180, help="Maximum total duration reduction allowed per pass in seconds (default: 180)")
-    ap.add_argument("--max-start-delay", type=int, default=180, help="Maximum start delay allowed for a pass in seconds (default: 180)")
+    ap.add_argument("--max-start-delay", type=int, default=180, help="Maximum start delay allowed for a pass in seconds (default: 180; minimum 10 because starts are ceiled to 10-second boundaries)")
     ap.add_argument(
         "--timeout-secs",
         type=int,
@@ -1465,7 +1513,19 @@ def main():
             "files and passed to mansched, but does not change which passes are scheduled."
         ),
     )
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help=(
+            "Write the channel output files and print the clearsched/mansched plan, "
+            "but do not run clearsched or mansched on any station."
+        ),
+    )
     args = ap.parse_args()
+
+    if args.fetch and args.inputs:
+        ap.error("positional inputs are not accepted with --fetch (schedules are fetched automatically)")
 
     # Parse --sat-priority SAT=PRIORITY entries
     sat_priority_map = {}  # type: Dict[str, int]
@@ -1482,8 +1542,11 @@ def main():
         ap.error("--gap must be >= 0")
     if args.max_trim < 0:
         ap.error("--max-trim must be >= 0")
-    if args.max_start_delay < 0:
-        ap.error("--max-start-delay must be >= 0")
+    if args.max_start_delay < 10:
+        ap.error(
+            "--max-start-delay must be >= 10: start times are ceiled to 10-second boundaries, "
+            "so an unaligned pass always needs up to 9 s of alignment delay"
+        )
     if args.timeout_secs <= 0:
         ap.error("--timeout-secs must be > 0")
     if args.ssh_connect_timeout <= 0:
@@ -1501,6 +1564,10 @@ def main():
     SSH_SERVER_ALIVE_COUNT_MAX = args.ssh_keepalive_count_max
     REMOTE_BATCH_SECS_PER_PASS = args.remote_batch_secs_per_pass
     RUN_RESCHED_BEFORE_LISTSCHED = not args.no_resched
+
+    # Station schedules and fetched files can contain operational data; keep
+    # new files private to the running user even in world-writable /tmp.
+    os.umask(0o077)
 
     if args.fetch:
         # Fetch mode: run listsched locally and on each remote host, write raw
@@ -1571,10 +1638,22 @@ def main():
 
     n_channels = len(input_paths)
 
+    if len(args.outputs) > n_slots:
+        print(
+            "WARNING: {} of the {} --out values have no matching channel and will be ignored".format(
+                len(args.outputs) - n_slots, len(args.outputs)
+            ),
+            file=sys.stderr,
+        )
+
     # Parse and merge all input schedules, then deduplicate
     all_passes = []  # type: List[Pass]
     for path in input_paths:
-        all_passes.extend(parse_schedule(path))
+        try:
+            all_passes.extend(parse_schedule(path))
+        except OSError as exc:
+            print("ERROR: cannot read input file {}: {}".format(path, exc), file=sys.stderr)
+            sys.exit(1)
     uniq = dedupe_passes(all_passes)
 
     # Build per-channel satellite exclusion sets
@@ -1633,24 +1712,43 @@ def main():
 
     # Write output files
     for i, (ch, path) in enumerate(zip(channels, out_paths), start=1):
-        write_schedule(path, ch)
+        try:
+            write_schedule(path, ch)
+        except (OSError, RuntimeError) as exc:
+            print("ERROR: writing channel {} output {}: {}".format(i, path, exc), file=sys.stderr)
+            sys.exit(1)
         print(f"Wrote {len(ch)} passes to channel {i}: {path}")
 
     # Write unscheduled passes
     not_sched_path = "/tmp/cosched_not_scheduled"
-    write_schedule(not_sched_path, unscheduled)
+    try:
+        write_schedule(not_sched_path, unscheduled)
+    except (OSError, RuntimeError) as exc:
+        print("ERROR: writing unscheduled passes to {}: {}".format(not_sched_path, exc), file=sys.stderr)
+        sys.exit(1)
     print(f"Wrote {len(unscheduled)} unscheduled passes to {not_sched_path}")
 
     # Read each remote target's own telemetry -> chain map before modifying any
     # station, so remote passes are loaded on the remote's chain numbers and an
-    # unreachable remote aborts the run before anything is cleared.
+    # unreachable remote aborts the run before anything is cleared. Hosts whose
+    # channel has no passes are not contacted: there is nothing to load there.
     remote_chain_maps = {}  # type: Dict[str, Dict[str, int]]
-    for target_kind, target_host in channel_targets:
+    for (target_kind, target_host), ch in zip(channel_targets, channels):
         if target_kind != "remote" or target_host is None or target_host in remote_chain_maps:
+            continue
+        if not ch:
             continue
         try:
             remote_chain_maps[target_host] = fetch_remote_telemetry_chain_map(target_host)
         except RuntimeError as exc:
+            if args.dry_run:
+                print(
+                    "WARNING: dry run: could not read {}'s chain map ({}); "
+                    "showing its plan with built-in chain defaults".format(target_host, exc),
+                    file=sys.stderr,
+                )
+                remote_chain_maps[target_host] = _FALLBACK_CHAIN_MAP
+                continue
             print(
                 "ERROR reading telemetry chain map from {}: {}; no schedules were changed.".format(target_host, exc),
                 file=sys.stderr,
@@ -1660,7 +1758,19 @@ def main():
     # Push each channel back to its configured target.
     for i, ch in enumerate(channels, start=1):
         target_kind, target_host = channel_targets[i - 1]
+        if not ch:
+            print("Channel {} has no passes; not pushing (station schedule left untouched).".format(i))
+            continue
         try:
+            if args.dry_run:
+                if target_kind == "unmapped":
+                    print(f"No push target configured for channel {i}; skipping push.")
+                    continue
+                where = "local station" if target_kind == "local" else target_host
+                print("DRY RUN channel {}: would clear {} and load:".format(i, where))
+                for line in describe_push_plan(ch, None if target_kind == "local" else remote_chain_maps[target_host]):
+                    print("  " + line)
+                continue
             if target_kind == "local":
                 clear_tschedule()
                 push_schedule_to_mansched(ch)
