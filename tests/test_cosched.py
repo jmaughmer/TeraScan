@@ -725,6 +725,8 @@ class CoschedMainRoutingTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
             write_schedule = stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
             stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
+            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
+            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
             stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
             stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
 
@@ -1483,6 +1485,8 @@ class CoschedCliGuardTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
             stack.enter_context(patch.object(cosched, "schedule_n_channels", Mock(return_value=([[]], []))))
             stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
+            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
+            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
             stack.enter_context(redirect_stdout(io.StringIO()))
             stack.enter_context(redirect_stderr(err))
             cosched.main()
