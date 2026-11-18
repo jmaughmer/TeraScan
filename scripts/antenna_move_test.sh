@@ -64,8 +64,13 @@ require_arg() {
   fi
 }
 
-is_uint() {
-  [[ "${1-}" =~ ^[0-9]+$ ]]
+is_uint () {
+  # Plain non-negative decimal integer. Leading zeros are rejected on purpose:
+  # bash reads 08 as an invalid octal literal inside $(( )), which makes
+  # validation conditions evaluate silently false and later arithmetic abort
+  # the script with no operator-visible message (stderr goes to the log).
+  # The digit cap keeps values inside 64-bit arithmetic.
+  [[ "${1-}" =~ ^(0|[1-9][0-9]*)$ ]] && (( ${#1} <= 18 ))
 }
 
 # Parse command line arguments
@@ -157,9 +162,16 @@ done
 ## End Variables ##
 
 ## Logging ##
-mkdir -p "${HOME}/logs"
+mkdir -p "${HOME}/logs" || die "cannot create log directory ${HOME}/logs"
 LOG="antenna_move_test-${STAMP}.log"
 MAINLOG="${HOME}/logs/${LOG}"
+
+# Check the log file is openable while stderr is still the terminal: if the
+# exec redirect below failed, errexit would abort before any operator-visible
+# message could be produced (fd 4 does not exist yet).
+if ! ( : >>"$MAINLOG" ) 2>/dev/null; then
+  die "cannot open log file ${MAINLOG} for writing"
+fi
 
 # send all output to the log file; fd 3 and fd 4 keep the terminal's
 # stdout and stderr for f_log and die
@@ -170,7 +182,9 @@ LOG_REDIRECTED=1
 f_log () {
   local NOW
   NOW=$(date +'%Y-%m-%d %H:%M:%S.%3N %Z')
-  echo "${NOW} - ${1-}" | tee /dev/fd/3
+  # || true: a closed terminal pipe must not kill a multi-hour sweep via
+  # errexit (tee would die of SIGPIPE); logging to the terminal is best-effort.
+  echo "${NOW} - ${1-}" | tee /dev/fd/3 || true
 }
 ## End Logging ##
 
@@ -179,14 +193,14 @@ command -v ac >/dev/null 2>&1 || die "'ac' command not found in PATH"
 command -v bc >/dev/null 2>&1 || die "'bc' command not found in PATH"
 command -v setqdc >/dev/null 2>&1 || die "'setqdc' command not found in PATH"
 
-is_uint "$TELEMETRY_CHAIN" || die "TELEMETRY_CHAIN must be an integer"
+is_uint "$TELEMETRY_CHAIN" || die "TELEMETRY_CHAIN must be an integer (decimal, no leading zeros)"
 [[ -n "${TELEMETRY_DATA:-}" ]] || die "TELEMETRY_DATA must be a non-empty string"
-is_uint "$AZ_START" || die "AZ_START must be an integer"
-is_uint "$AZ_END" || die "AZ_END must be an integer"
-is_uint "$AZ_STEP" || die "AZ_STEP must be an integer"
-is_uint "$EL_START" || die "EL_START must be an integer"
-is_uint "$EL_END" || die "EL_END must be an integer"
-is_uint "$EL_STEP" || die "EL_STEP must be an integer"
+is_uint "$AZ_START" || die "AZ_START must be an integer (decimal, no leading zeros)"
+is_uint "$AZ_END" || die "AZ_END must be an integer (decimal, no leading zeros)"
+is_uint "$AZ_STEP" || die "AZ_STEP must be an integer (decimal, no leading zeros)"
+is_uint "$EL_START" || die "EL_START must be an integer (decimal, no leading zeros)"
+is_uint "$EL_END" || die "EL_END must be an integer (decimal, no leading zeros)"
+is_uint "$EL_STEP" || die "EL_STEP must be an integer (decimal, no leading zeros)"
 
 if (( AZ_START > 3600 )); then
   die "AZ_START must be between 0 and 3600"
@@ -213,12 +227,12 @@ if (( EL_START != EL_END && EL_STEP <= 0 )); then
   die "EL_STEP must be greater than 0 when EL_START and EL_END differ"
 fi
 
-is_uint "$POSITION_TIMEOUT" || die "POSITION_TIMEOUT must be an integer"
+is_uint "$POSITION_TIMEOUT" || die "POSITION_TIMEOUT must be an integer (decimal, no leading zeros)"
 if (( POSITION_TIMEOUT <= 0 )); then
   die "POSITION_TIMEOUT must be greater than 0"
 fi
 
-is_uint "$TOLERANCE" || die "TOLERANCE must be an integer"
+is_uint "$TOLERANCE" || die "TOLERANCE must be an integer (decimal, no leading zeros)"
 ## End Input Validation ##
 
 ## Functions ##
@@ -248,6 +262,16 @@ check_current_position () {
   CUR_AZ=$(echo "$POS" | grep -o 'Az:[[:space:]]*[0-9.]*' | grep -o '[0-9.]*' || true)
   CUR_EL=$(echo "$POS" | grep -o 'El:[[:space:]]*[0-9.]*' | grep -o '[0-9.]*' || true)
   AGC_LEVEL=$(echo "$AGC" | grep -o 'Reply:L[0-9]*' | grep -o '[0-9]*' || true)
+  # Treat malformed readings like missing ones so callers skip the CSV row
+  # instead of writing fields that arithmetic would later read as 0.
+  [[ "${CUR_AZ:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] || CUR_AZ=""
+  [[ "${CUR_EL:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] || CUR_EL=""
+  # Same magnitude cap as check_test_position: more than 11 integer digits
+  # would push the tenths conversion past bash's 64-bit range (and bc even
+  # line-wraps its output that long), so treat them as unparseable too.
+  local az_int=${CUR_AZ%%.*} el_int=${CUR_EL%%.*}
+  if [[ -n "$az_int" ]] && (( ${#az_int} > 11 )); then CUR_AZ=""; fi
+  if [[ -n "$el_int" ]] && (( ${#el_int} > 11 )); then CUR_EL=""; fi
   f_log "Current Position: Az: ${CUR_AZ:-N/A} El: ${CUR_EL:-N/A} AGC: ${AGC_LEVEL:-N/A}"
 }
 
@@ -270,9 +294,37 @@ check_test_position () {
       continue
     fi
 
+    # Strict numeric format: an empty or malformed value reaching $(( )) is
+    # silently treated as 0, which could pass the tolerance check on a bogus
+    # reading. Only accept plain decimal degrees here.
+    if [[ ! "$AZ" =~ ^[0-9]+([.][0-9]+)?$ || ! "$EL" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      f_log "Could not parse position from telemetry output; retrying"
+      continue
+    fi
+
     local AZ_TENTHS EL_TENTHS
     AZ_TENTHS=$(to_tenths "$AZ")
     EL_TENTHS=$(to_tenths "$EL")
+    if [[ ! "${AZ_TENTHS:-}" =~ ^[0-9]+$ || ! "${EL_TENTHS:-}" =~ ^[0-9]+$ ]]; then
+      f_log "Position conversion to tenths failed; retrying"
+      continue
+    fi
+
+    # Cap the magnitude before any bash arithmetic: readings above 12 digits
+    # of tenths overflow bash's signed 64-bit math, which wraps silently, and
+    # bash's % keeps the dividend's sign — a wrapped negative remainder would
+    # break the wrap-around diff below exactly like the Az: 3605.0 bug did.
+    # (A numeric (( value > bound )) guard cannot work here: the comparison
+    # itself wraps.) No real controller reports angles this large.
+    if (( ${#AZ_TENTHS} > 12 || ${#EL_TENTHS} > 12 )); then
+      f_log "Telemetry magnitude out of range (Az: $AZ, El: $EL); retrying"
+      continue
+    fi
+
+    # Normalize out-of-range telemetry (e.g. Az: 3605.0) into 0-3599 so the
+    # wrap-around math below cannot produce a negative difference. With the
+    # magnitude cap above, the modulo operand is far inside 64-bit range.
+    AZ_TENTHS=$(( AZ_TENTHS % 3600 ))
 
     # Calculate azimuth difference considering circular nature (0-3600 tenths)
     local AZ_DIFF_RAW AZ_DIFF_ABS AZ_DIFF_WRAP AZ_DIFF
@@ -310,7 +362,11 @@ check_test_position () {
 
 configure_downconverter () {
   f_log "Configuring downconverter on chain $TELEMETRY_CHAIN for data type ${TELEMETRY_DATA}"
-  setqdc "$TELEMETRY_CHAIN" "$TELEMETRY_DATA"  | tee /dev/fd/3
+  # Route failures through die: with errexit+pipefail a bare `setqdc | tee`
+  # would abort with the error only in the log file, invisible on screen.
+  if ! setqdc "$TELEMETRY_CHAIN" "$TELEMETRY_DATA" | { tee /dev/fd/3 || true; }; then
+    die "setqdc failed; downconverter not configured"
+  fi
 }
 
 init_csv_output () {
@@ -326,7 +382,12 @@ test_azimuth_movement () {
     while (( i <= AZ_END )); do
       AZ_TEST_START="$i"
       f_log "Setting azimuth: $i"
-      ac "$TELEMETRY_CHAIN" "A$i" | tee /dev/fd/3
+      # Transient command failures warn and continue: the settle check still
+      # decides whether the position was reached and whether the CSV row is
+      # written, and die/timeout semantics stay unchanged.
+      if ! ac "$TELEMETRY_CHAIN" "A$i" | { tee /dev/fd/3 || true; }; then
+        f_log "WARNING: azimuth movement command failed for azimuth $i; relying on the position check"
+      fi
       f_log "Waiting for antenna to settle"
       check_test_position
       if (( ! POSITION_SETTLED )); then
@@ -347,7 +408,12 @@ test_azimuth_movement () {
     while (( i >= AZ_END )); do
       AZ_TEST_START="$i"
       f_log "Setting azimuth: $i"
-      ac "$TELEMETRY_CHAIN" "A$i" | tee /dev/fd/3
+      # Transient command failures warn and continue: the settle check still
+      # decides whether the position was reached and whether the CSV row is
+      # written, and die/timeout semantics stay unchanged.
+      if ! ac "$TELEMETRY_CHAIN" "A$i" | { tee /dev/fd/3 || true; }; then
+        f_log "WARNING: azimuth movement command failed for azimuth $i; relying on the position check"
+      fi
       f_log "Waiting for antenna to settle"
       check_test_position
       if (( ! POSITION_SETTLED )); then
@@ -385,9 +451,13 @@ check_current_position
 f_log "Configuring downconverter for telemetry chain $TELEMETRY_CHAIN and data type $TELEMETRY_DATA"
 configure_downconverter
 f_log "Setting starting azimuth, AZ=$AZ_START"
-ac "$TELEMETRY_CHAIN" "A$AZ_START"
+if ! ac "$TELEMETRY_CHAIN" "A$AZ_START"; then
+  f_log "WARNING: initial azimuth positioning failed; relying on the position check"
+fi
 f_log "Setting starting elevation, EL=$EL_START"
-ac "$TELEMETRY_CHAIN" "E$EL_START"
+if ! ac "$TELEMETRY_CHAIN" "E$EL_START"; then
+  f_log "WARNING: initial elevation positioning failed; relying on the position check"
+fi
 f_log "Starting movement test and checking background AGC signal levels."
 init_csv_output
 AZ_TEST_START=$AZ_START
@@ -398,7 +468,9 @@ if (( EL_START < EL_END )); then
   i=$EL_START
   while (( i <= EL_END )); do
     f_log "Moving elevation to $i (stepping up towards $EL_END)"
-    ac "$TELEMETRY_CHAIN" "E$i" | tee /dev/fd/3
+    if ! ac "$TELEMETRY_CHAIN" "E$i" | { tee /dev/fd/3 || true; }; then
+      f_log "WARNING: elevation movement command failed for elevation $i; relying on the position check"
+    fi
     EL_TEST_START="$i"
     f_log "Getting current position"
     check_test_position
@@ -409,7 +481,9 @@ elif (( EL_START > EL_END )); then
   i=$EL_START
   while (( i >= EL_END )); do
     f_log "Moving elevation to $i (stepping down towards $EL_END)"
-    ac "$TELEMETRY_CHAIN" "E$i" | tee /dev/fd/3
+    if ! ac "$TELEMETRY_CHAIN" "E$i" | { tee /dev/fd/3 || true; }; then
+      f_log "WARNING: elevation movement command failed for elevation $i; relying on the position check"
+    fi
     EL_TEST_START="$i"
     f_log "Getting current position"
     check_test_position

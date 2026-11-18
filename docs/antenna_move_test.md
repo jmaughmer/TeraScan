@@ -69,14 +69,15 @@ Written to `~/logs/antenna_move_test-<STAMP>.log`. All `f_log` messages (includi
 
 1. **Validation** – All inputs are validated before any antenna commands are issued.
 2. **Current position** – The starting position and AGC level are read (`ac <chain> P` and `ac <chain> %`) and logged. This does not move the antenna.
-3. **Downconverter configuration** – `setqdc` is called once to configure the telemetry chain.
-4. **Initial positioning** – The antenna is commanded to `AZ_START` / `EL_START` and the script waits until it arrives (within ±2.0° in both azimuth and elevation).
+3. **Downconverter configuration** – `setqdc` is called once to configure the telemetry chain. A failure aborts immediately with an `ERROR:` on the terminal (nothing has moved yet).
+4. **Initial positioning** – The antenna is commanded to `AZ_START` / `EL_START` and the script waits until it arrives (within ±2.0° in both azimuth and elevation). If a positioning command itself fails, a warning is logged and the position check decides whether the target was reached anyway.
 5. **Sweep loop** – If elevation range is non-trivial (`EL_START ≠ EL_END`), the outer loop steps through elevation; the inner loop sweeps azimuth at each elevation. If elevation is fixed, only the azimuth sweep runs.
    - Azimuth is swept **clockwise** when `AZ_START < AZ_END`, **counterclockwise** otherwise.
    - Elevation is stepped **up** when `EL_START < EL_END`, **down** otherwise.
    - Each sweep visits the start value, then every step up to and including the end value. If the range is not a multiple of the step, the last position is the last step before the end value. For example, `--az-start 0 --az-end 3600 --az-step 70` stops at 3570.
    - In a 2-D sweep, every elevation row restarts at `AZ_START`, so the antenna slews back across the whole azimuth range between rows. Allow for that slew in `--position-timeout`.
-6. **Position check** – After each azimuth command the script waits for the antenna to settle within `--tolerance` tenths of a degree on both axes (default ±2.0°; the azimuth check handles the 0°/360° wrap), then reads back the actual position and AGC level and appends a row to the CSV. The wait is bounded by `--position-timeout` seconds of wall-clock time (it counts the actual elapsed time, not just the one-second polls, so a slow `ac` call shortens the number of attempts rather than extending the deadline). If the antenna does not settle in time the script aborts, unless `--skip-on-timeout` was given: then it logs a warning, skips the CSV row for that azimuth, and continues with the next one.
+   - A transient `ac` movement-command failure during the sweep logs a warning and continues; the following position check and the CSV gating work exactly as if the command had succeeded.
+6. **Position check** – After each azimuth command the script waits for the antenna to settle within `--tolerance` tenths of a degree on both axes (default ±2.0°; the azimuth check handles the 0°/360° wrap, normalizing out-of-range readings above 360° into a full turn before comparing), then reads back the actual position and AGC level and appends a row to the CSV. Readings that are missing or not plain numbers are logged as `Could not parse position ...` and retried; readings whose magnitude exceeds 12 digits of tenths (which would overflow bash's 64-bit arithmetic) are logged as `Telemetry magnitude out of range ...` and retried; they are never accepted as evidence that the antenna settled. The wait is bounded by `--position-timeout` seconds of wall-clock time (it counts the actual elapsed time, not just the one-second polls, so a slow `ac` call shortens the number of attempts rather than extending the deadline). If the antenna does not settle in time the script aborts, unless `--skip-on-timeout` was given: then it logs a warning, skips the CSV row for that azimuth, and continues with the next one.
 
 ## Safety notes
 
@@ -129,14 +130,17 @@ Common error messages:
 | Message | Cause |
 |---------|-------|
 | `'<cmd>' command not found in PATH` | `ac`, `bc` or `setqdc` is not installed or not on `PATH` |
-| `<NAME> must be an integer` | A numeric option was given a non-integer (or negative) value |
+| `<NAME> must be an integer (decimal, no leading zeros)` | A numeric option was given a non-integer, negative, leading-zero (`08`), or oversized (> 18 digits) value. Leading zeros are rejected because bash would treat them as invalid octal numbers in arithmetic, silently breaking the sweep |
 | `AZ_START must be between 0 and 3600` (and similar) | An azimuth value is above 3600 or an elevation value is above 900 |
 | `AZ_START and AZ_END must be different` | Both values are identical; no movement would occur |
 | `AZ_STEP must be greater than 0` | Zero or negative step would cause an infinite loop |
 | `EL_STEP must be greater than 0 when EL_START and EL_END differ` | Elevation range specified but no step size given |
 | `Antenna did not reach target position within <N>s` | The antenna failed to settle within the `--position-timeout` window; with `--skip-on-timeout` this is logged as a warning instead and the CSV row for that azimuth is skipped |
-| `TOLERANCE must be an integer` | `--tolerance` was not a non-negative integer (tenths of a degree) |
 | `Missing value for <opt>` | An option flag was provided without a following value |
 | `Unknown option: <opt>` | An unrecognized option was given |
+| `ERROR: cannot create log directory <dir>` / `ERROR: cannot open log file <file> for writing` | `$HOME/logs` is not writable; reported on the terminal before any output redirection happens |
+| `ERROR: setqdc failed; downconverter not configured` | The downconverter configuration command failed at startup (fatal, before the sweep begins) |
+
+Soft warnings during the sweep (logged, run continues): `WARNING: azimuth/elevation movement command failed for ...` and `WARNING: initial azimuth/elevation positioning failed ...` mean one transient `ac` failure — the following position check still decides whether the position counts as reached. `Could not parse position from telemetry output; retrying` means the `ac` position output was missing or non-numeric; garbage readings are never accepted as evidence that the antenna settled.
 
 The script exits with status `0` on success and `1` on any `die` error. If a command such as `ac` or `setqdc` fails unexpectedly, `errexit` stops the script with that command's exit status.
