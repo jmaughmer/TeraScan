@@ -181,7 +181,7 @@ Each successfully fetched schedule keeps the push target it came from.
 
 Telemetry chain mapping is loaded from `/opt/terascan/pass/config/system.config`, separately for each station:
 
-- The local channel uses the local `system.config`. The local file is read lazily, on the first push that needs it, never at import time.
+- The local channel uses the local `system.config`, read before any schedule is changed.
 - Each remote channel uses that remote host's own `system.config`, read over SSH before any schedule is changed. Stations can number their chains differently, so a remote host's passes are never loaded with the local station's chain numbers. Hosts whose channel has no passes to load are not contacted at all.
 - If a remote host cannot be reached while its `system.config` is being read, the run aborts before any station (local or remote) is cleared. With `--dry-run` the read is attempted best-effort instead: a failure only prints a warning and the plan is shown with the built-in chain defaults.
 - Numeric section names (for example `[1]`, `[2]`, ...) are treated as chain IDs.

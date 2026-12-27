@@ -14,6 +14,10 @@ _Avoid_: target, host
 A station's numbered receiving path for a telemetry type. Stations can number their chains differently.
 _Avoid_: channel
 
+**Load**:
+Replacing a station's pass schedule with a channel's placed passes: the old schedule is cleared, then each pass is added.
+_Avoid_: push
+
 ### Scheduling
 
 **Pass**:
