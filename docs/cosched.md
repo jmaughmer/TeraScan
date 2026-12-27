@@ -15,7 +15,7 @@ Each remote station is cleared and loaded in a single SSH session, so no second 
 | `listsched` | TeraScan binary – reads the current pass schedule (fetch mode only) |
 | `clearsched` | TeraScan binary – clears the existing schedule before loading a new one |
 | `mansched` | TeraScan binary – loads individual passes into TeraScan |
-| `ssh` | OpenSSH client – used to fetch from, read `system.config` on, and push to remote hosts |
+| `ssh` | OpenSSH client – used to fetch from, check and load remote stations |
 
 All TeraScan binaries are expected at `/opt/terascan/bin/`. `resched` and `listsched` (locally and over SSH) and the remote `clearsched` and `mansched` run through `bash` after sourcing `/opt/terascan/etc/tscan.bash_profile`. The local `clearsched` and `mansched` are run directly, without sourcing the profile.
 
@@ -67,7 +67,7 @@ Output paths in fetch mode follow the source each channel came from, not the cha
 | `--ssh-keepalive-interval <int>` | `30` | SSH `ServerAliveInterval` in seconds |
 | `--ssh-keepalive-count-max <int>` | `3` | SSH `ServerAliveCountMax` |
 | `--remote-batch-secs-per-pass <int>` | `10` | Extra timeout in seconds per pass when loading a remote station, added to twice `--timeout-secs` (must be ≥ 0) |
-| `--remote-host <host>` | — | Remote station as an SSH target (repeat for each station). File mode: push target for channel 2, 3, … in order. Fetch mode: also a schedule source |
+| `--remote-host <host>` | — | Remote station as an SSH target (repeat for each station; the same value twice is rejected). File mode: push target for channel 2, 3, … in order. Fetch mode: also a schedule source |
 | `--exclude-sat <sat>` | — | Exclude a satellite from **all** channels (repeat for multiple) |
 | `--local-exclude-sat <sat>` | — | Exclude a satellite from the local target only (repeat for multiple) |
 | `--remote-exclude-sat <sat>` | — | Exclude a satellite from remote targets only (repeat for multiple) |
@@ -77,6 +77,8 @@ Output paths in fetch mode follow the source each channel came from, not the cha
 ### Remote host targets
 
 `--remote-host` accepts any destination `ssh` accepts: `host`, `user@host`, or a `Host` alias from `~/.ssh/config`. `ssh` does not accept `host:port`; to use a non-default port, key or user, define a `Host` alias in `~/.ssh/config` and pass the alias. SSH runs with `BatchMode=yes`, so key-based login must already work without any prompt.
+
+Give each station once. Repeating a `--remote-host` value is an argument error (exit `2`), because the second load would clear the first. `cosched.py` compares only the text, so it does not notice two different names for the same station.
 
 ## Satellite exclusion
 
@@ -174,19 +176,28 @@ Each successfully fetched schedule keeps the push target it came from.
 - A locally fetched schedule is pushed locally.
 - A schedule fetched from `--remote-host user@host` is pushed back to `user@host`.
 - A fetched schedule with no pass entries is treated as a failed fetch and does not become a channel.
-- If a scheduled channel ends up with no passes (for example, every pass was already in the past), that channel is not pushed and its source host keeps its existing schedule; that host's `system.config` is not read over SSH either.
+- If a scheduled channel ends up with no passes (for example, every pass was already in the past), that channel is not pushed and its source host keeps its existing schedule; that host is not checked over SSH either.
 - If some fetches fail, the remaining channels are still pushed to their original sources rather than being remapped by their compressed channel number.
+
+## Station checks
+
+Before any schedule is changed, `cosched.py` checks every station that has passes to load, the local one included:
+
+- `/opt/terascan/bin/clearsched` and `/opt/terascan/bin/mansched` exist and are executable.
+- Its chain numbers are read from `system.config` (see [Telemetry-to-chain mapping](#telemetry-to-chain-mapping)). A missing or unusable file is only a warning.
+
+A remote station is checked in one SSH call, so it must also be reachable. If any check fails, the run stops with exit status `1` and no station (local or remote) is cleared. Stations whose channel has no passes to load are not contacted at all.
+
+With `--dry-run`, a failed check only prints a warning and the plan is shown with the built-in chain numbers, so a dry run also works on a machine without TeraScan.
 
 ## Telemetry-to-chain mapping
 
 Telemetry chain mapping is loaded from `/opt/terascan/pass/config/system.config`, separately for each station:
 
-- The local channel uses the local `system.config`, read before any schedule is changed.
-- Each remote channel uses that remote host's own `system.config`, read over SSH before any schedule is changed. Stations can number their chains differently, so a remote host's passes are never loaded with the local station's chain numbers. Hosts whose channel has no passes to load are not contacted at all.
-- If a remote host cannot be reached while its `system.config` is being read, the run aborts before any station (local or remote) is cleared. With `--dry-run` the read is attempted best-effort instead: a failure only prints a warning and the plan is shown with the built-in chain defaults.
+- Each channel uses the `system.config` of the station it is loaded onto, read during the [station check](#station-checks), before any schedule is changed. Stations can number their chains differently, so a remote station's passes are never loaded with the local station's chain numbers.
 - Numeric section names (for example `[1]`, `[2]`, ...) are treated as chain IDs.
 - `telemetry.name` values in those sections are mapped (case-insensitive) to chain IDs.
-- If a station's `system.config` is missing or has no usable mapping, `cosched.py` falls back to the built-in defaults below for that station.
+- If a station's `system.config` is missing or has no usable mapping, `cosched.py` prints a warning naming the station and uses the built-in defaults below for it. This applies to the local station too.
 
 | Telemetry | Chain |
 |-----------|-------|
@@ -312,13 +323,13 @@ python3 cosched.py --fetch \
 
 ## Push failures and dry runs
 
-Unreadable input files, unwritable output paths (including paths that are pre-existing symlinks, which are refused), failed fetches, and push-step failures all exit `1` with a one-line `ERROR:` message instead of a traceback. A run that cannot read an input file stops before anything is written or pushed.
+Unreadable input files, unwritable output paths (including paths that are pre-existing symlinks, which are refused), failed fetches, and push-step failures all exit `1` with a one-line `ERROR:` message instead of a traceback. A run that cannot read an input file stops before anything is written or pushed, and a run that fails a [station check](#station-checks) stops before any schedule is changed.
 
-`clearsched` and `mansched` failures still abort the run immediately: channels pushed before the failure keep their new schedules, the failing station may be left partly loaded, and later channels keep their old schedules (see [Subprocess timeouts](#subprocess-timeouts)).
+Once loading has started, `clearsched` and `mansched` failures abort the run immediately: channels pushed before the failure keep their new schedules, the failing station may be left partly loaded, and later channels keep their old schedules (see [Subprocess timeouts](#subprocess-timeouts)).
 
 If the SSH connection is lost or times out while a remote station is being loaded, `cosched.py` cannot tell how far the load got. The error then says that the state of the station's schedule is unknown: it may be unchanged, cleared or partly loaded, and commands already running there may still finish. Check it with `listsched` on that station before running again.
 
-`--dry-run` writes the channel output files and `/tmp/cosched_not_scheduled` as usual, then prints the exact `clearsched` + `mansched` commands each channel *would* run, in push order, without touching any station:
+`--dry-run` writes the channel output files and `/tmp/cosched_not_scheduled` as usual, then prints the exact `clearsched` + `mansched` commands each channel *would* run, in push order, without changing any station:
 
 ```
 DRY RUN channel 1: would clear local station and load:
@@ -329,7 +340,7 @@ Passes with zero remaining duration are omitted from the plan (they would not be
 
 ## Subprocess timeouts
 
-All calls to `listsched`, `clearsched`, `mansched`, and remote SSH commands (including reading each remote `system.config`) use `--timeout-secs` (default: 120).
+All calls to `listsched`, `clearsched`, `mansched`, and remote SSH commands (including each remote station check) use `--timeout-secs` (default: 120).
 
 The one exception is loading a remote station. `clearsched` and every `mansched` call share one SSH session, so with a single 120-second budget a long schedule could time out after `clearsched` had already emptied that station. The timeout is therefore 2 × `--timeout-secs` (one for `clearsched`, one for the `mansched` calls) + `--remote-batch-secs-per-pass` × number of passes. With the defaults, a 30-pass load gets 2 × 120 + 10 × 30 = 540 seconds. Set `--remote-batch-secs-per-pass 0` for a fixed 2 × `--timeout-secs`.
 
@@ -339,7 +350,7 @@ SSH behavior is additionally controlled by:
 - `--ssh-keepalive-interval` (default: 30)
 - `--ssh-keepalive-count-max` (default: 3)
 
-Timeouts and subprocess failures are logged to stdout/stderr. If any remote host cannot be reached when its `system.config` is read (just before the push phase), the run aborts without changing any schedule. Once the push phase begins, a `clearsched` or `mansched` failure aborts the run immediately so later channels are not modified after a failed push step.
+Timeouts and subprocess failures are logged to stdout/stderr. If any [station check](#station-checks) fails (just before the push phase), the run aborts without changing any schedule. Once the push phase begins, a `clearsched` or `mansched` failure aborts the run immediately so later channels are not modified after a failed push step.
 
 Channels are pushed one after another and there is no rollback. If a push fails partway, channels pushed before it keep their new schedules, the failing station may be left partly loaded, and later channels keep their old schedules. The output files and, in fetch mode, the fetched `/tmp/*.sched` files remain available for recovery.
 
@@ -348,5 +359,5 @@ Channels are pushed one after another and there is no rollback. If a push fails 
 | Status | Meaning |
 |--------|---------|
 | `0` | All channels were written and every push target was updated (channels without a push target are only written) |
-| `1` | No schedule could be fetched, a remote `system.config` could not be read, a `clearsched`/`mansched` step failed, or another error occurred (for example, an unreadable input file) |
-| `2` | Invalid command-line arguments (for example, positional inputs together with `--fetch`, or `--max-start-delay` below 10) |
+| `1` | No schedule could be fetched, a station check failed, a `clearsched`/`mansched` step failed, or another error occurred (for example, an unreadable input file) |
+| `2` | Invalid command-line arguments (for example, positional inputs together with `--fetch`, a repeated `--remote-host`, or `--max-start-delay` below 10) |

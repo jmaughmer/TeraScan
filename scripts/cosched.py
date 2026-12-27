@@ -103,12 +103,16 @@ In both modes:
 - A channel whose schedule ends up empty is never pushed: clearsched and mansched
     are skipped and that station keeps its existing schedule. Use --dry-run to write
     the output files and print the clearsched/mansched plan without touching any
-    station (remote chain maps are still attempted best-effort, without aborting).
-- Telemetry is mapped to chain numbers per station: the local channel uses the local
-    system.config, and each remote channel uses that remote host's own system.config,
-    read over SSH before any schedule is changed. If a remote host cannot be reached at
-    that point, the run aborts without clearing any station. Hosts whose channel has no
-    passes to load are not contacted at all.
+    station. Stations are still checked, but a failed check only prints a warning.
+- Every station with passes to load, the local one included, is checked before any
+    schedule is changed: it must be reachable and have clearsched and mansched. If any
+    check fails, the run aborts without clearing any station. Stations whose channel has
+    no passes to load are not contacted at all.
+- Telemetry is mapped to chain numbers from each station's own system.config, read
+    during that check. If it is missing or has no usable entries, a warning is printed
+    and the built-in chain numbers are used.
+- Repeating a --remote-host is rejected, because its second load would clear its first.
+    Two different names for the same station are not detected.
 - Passes that could not be placed on any channel (past passes, passes blocked by the gap,
     trim, minimum-duration and start-delay limits on all channels, or passes shorter than
     10 seconds) are
@@ -172,50 +176,42 @@ _FALLBACK_CHAIN_MAP = {
 }
 
 
-def _chain_map_from_config(cfg):
-    # type: (configparser.RawConfigParser) -> Dict[str, int]
-    """Return the telemetry-name -> chain-number entries found in a parsed system.config."""
-    result = {}  # type: Dict[str, int]
+def chain_map_from_config(text: str, station_name: str) -> Dict[str, int]:
+    """Return the telemetry-name -> chain-number map in the text of a station's system.config.
+
+    Numeric sections (e.g. ``[1]``, ``[2]``) are chains and their telemetry.name is the
+    key, in lowercase. If the text has no usable entries, warns and returns the built-in
+    map instead.
+    """
+    chain_map = {}  # type: Dict[str, int]
+    cfg = configparser.RawConfigParser()
+    try:
+        cfg.read_string(text)
+    except configparser.Error as exc:
+        print(
+            "WARNING: could not parse {} on {}: {}; using built-in defaults".format(
+                SYSTEM_CONFIG, station_name, exc
+            ),
+            file=sys.stderr,
+        )
+        return _FALLBACK_CHAIN_MAP
     for section in cfg.sections():
         try:
             chain = int(section)
         except ValueError:
             continue  # skip non-numeric sections (e.g. [antenna-1], [system])
-        if cfg.has_option(section, "telemetry.name"):
-            telem = cfg.get(section, "telemetry.name").strip().lower()
-            if telem:
-                result[telem] = chain
-    return result
-
-
-def load_telemetry_chain_map(path=SYSTEM_CONFIG, default=None):
-    # type: (str, Optional[Dict[str, int]]) -> Dict[str, int]
-    """Build a telemetry-name -> chain-number map from a TeraScan system.config file.
-
-    Reads the INI-format system.config and returns a dict mapping lowercase
-    telemetry names to their integer chain numbers derived from numeric section
-    headers (e.g. ``[1]``, ``[2]``).  Falls back to *default* when the file
-    cannot be read, is missing, or yields no usable entries.
-
-    Args:
-        path: Path to the system.config file (default: SYSTEM_CONFIG).
-        default: Mapping returned when the file is unavailable or empty.
-                 Defaults to _FALLBACK_CHAIN_MAP when not supplied.
-
-    Returns:
-        A dict mapping telemetry name (str, lowercase) -> chain number (int).
-    """
-    if default is None:
-        default = _FALLBACK_CHAIN_MAP
-    try:
-        cfg = configparser.RawConfigParser()
-        cfg.read(path)
-        result = _chain_map_from_config(cfg)
-        return result if result else default
-    except Exception as exc:
-        print("WARNING: could not load telemetry chain map from {}: {}".format(path, exc),
-              file=sys.stderr)
-        return default
+        telem = cfg.get(section, "telemetry.name", fallback="").strip().lower()
+        if telem:
+            chain_map[telem] = chain
+    if not chain_map:
+        print(
+            "WARNING: no telemetry chain map in {} on {}; using built-in defaults".format(
+                SYSTEM_CONFIG, station_name
+            ),
+            file=sys.stderr,
+        )
+        return _FALLBACK_CHAIN_MAP
+    return chain_map
 
 
 class Pass:
@@ -889,17 +885,21 @@ class Station:
         raise NotImplementedError
 
     def prepare(self, passes: List[Pass]) -> Load:
-        """Return the load that would replace the station's schedule with passes."""
+        """Check the station and return the load that would replace its schedule with passes."""
         problem = None  # type: Optional[str]
         try:
-            chain_map = self._read_chain_map()
+            chain_map = self._check()
         except RuntimeError as exc:
             problem = str(exc)
             chain_map = _FALLBACK_CHAIN_MAP
         return Load(mansched_commands(passes, chain_map), self._clear_and_load, problem)
 
-    def _read_chain_map(self) -> Dict[str, int]:
-        """Return the station's own telemetry -> chain map, or raise RuntimeError."""
+    def _check(self) -> Dict[str, int]:
+        """Confirm the station can be loaded and return its telemetry -> chain map.
+
+        Changes nothing. Raises RuntimeError if the station cannot be reached or lacks
+        clearsched or mansched.
+        """
         raise NotImplementedError
 
     def _clear_and_load(self, commands: List[List[str]]) -> None:
@@ -926,19 +926,22 @@ class LocalStation(Station):
         cmd += shlex.quote(LISTSCHED)
         return _read_output(["bash", "-c", cmd], self._settings.timeout_secs, "listsched")
 
-    def _read_chain_map(self) -> Dict[str, int]:
-        return load_telemetry_chain_map()
+    def _check(self) -> Dict[str, int]:
+        for path in (CLEARSCHED, MANSCHED):
+            if not _is_executable(path):
+                raise RuntimeError("Command not found or not executable: {}".format(path))
+        try:
+            with open(SYSTEM_CONFIG, "r", encoding="utf-8", errors="ignore") as f:
+                config = f.read()
+        except OSError:
+            config = ""  # as for a remote station: warn and use the built-in chain numbers
+        return chain_map_from_config(config, self.name)
 
     def _clear_and_load(self, commands: List[List[str]]) -> None:
         timeout = self._settings.timeout_secs
-        if not _is_executable(CLEARSCHED):
-            raise RuntimeError("Command not found or not executable: {}".format(CLEARSCHED))
         print("Running: {}".format(CLEARSCHED))
         _finish_step(_run_process([CLEARSCHED], timeout, "Command", ": {}".format(CLEARSCHED)), "Command")
         print("Cleared terascan schedule")
-
-        if not _is_executable(MANSCHED):
-            raise RuntimeError("Command not found or not executable: {}".format(MANSCHED))
         for command in commands:
             print("Running:", " ".join(command))
             _finish_step(_run_process(command, timeout, "mansched"), "mansched")
@@ -967,30 +970,17 @@ class RemoteStation(Station):
         script += shlex.quote(LISTSCHED)
         return self._read("bash -lc " + shlex.quote(script))
 
-    def _read_chain_map(self) -> Dict[str, int]:
-        """Read system.config over SSH; the built-in map stands in if it has no usable entries.
-
-        Stations may number their chains differently, so the local map is never used here.
-        """
-        text = self._read("bash -c " + shlex.quote(
-            "if [ -r {path} ]; then cat {path}; fi".format(path=shlex.quote(SYSTEM_CONFIG))
-        ))
-        try:
-            cfg = configparser.RawConfigParser()
-            cfg.read_string(text)
-            chain_map = _chain_map_from_config(cfg)
-        except configparser.Error as exc:
-            print("WARNING: could not parse {} on {}: {}".format(SYSTEM_CONFIG, self._host, exc), file=sys.stderr)
-            return _FALLBACK_CHAIN_MAP
-        if not chain_map:
-            print(
-                "WARNING: no telemetry chain map in {} on {}; using built-in defaults".format(
-                    SYSTEM_CONFIG, self._host
-                ),
-                file=sys.stderr,
-            )
-            return _FALLBACK_CHAIN_MAP
-        return chain_map
+    def _check(self) -> Dict[str, int]:
+        script = (
+            "for cmd in {clearsched} {mansched}; do "
+            "if [ ! -f $cmd ] || [ ! -x $cmd ]; then "
+            "echo \"Command not found or not executable: $cmd\" >&2; exit 127; "
+            "fi; done; "
+            "if [ -r {config} ]; then cat {config}; fi"
+        ).format(
+            clearsched=shlex.quote(CLEARSCHED), mansched=shlex.quote(MANSCHED), config=shlex.quote(SYSTEM_CONFIG)
+        )
+        return chain_map_from_config(self._read("bash -c " + shlex.quote(script)), self.name)
 
     def _clear_and_load(self, commands: List[List[str]]) -> None:
         # One session does it all, so no second connection can fail once the station is empty.
@@ -1244,6 +1234,10 @@ def main(make_station=make_station):
         except ValueError:
             ap.error("--sat-priority priority must be an integer, got: {!r}".format(pri_str.strip()))
 
+    for host in args.remote_hosts:
+        if args.remote_hosts.count(host) > 1:
+            ap.error("--remote-host {} is given more than once; its second load would clear its first".format(host))
+
     if args.gap < 0:
         ap.error("--gap must be >= 0")
     if args.max_trim < 0:
@@ -1426,8 +1420,9 @@ def main(make_station=make_station):
         sys.exit(1)
     print(f"Wrote {len(unscheduled)} unscheduled passes to {not_sched_path}")
 
-    # Prepare every load before running any, so a station that cannot be loaded aborts the
-    # run before anything is cleared. Stations with no passes to load are not contacted.
+    # Prepare every load, which checks its station, before running any. A station that
+    # cannot be loaded aborts the run before anything is cleared. Stations with no passes
+    # to load are not contacted.
     loads = []  # type: List[Optional[Load]]
     for station, ch in zip(channel_stations, channels):
         if station is None or not ch:
@@ -1436,15 +1431,13 @@ def main(make_station=make_station):
         load = station.prepare(ch)
         if load.problem is not None and args.dry_run:
             print(
-                "WARNING: dry run: could not read {}'s chain map ({}); "
+                "WARNING: dry run: {} cannot be loaded ({}); "
                 "showing its plan with built-in chain defaults".format(station.name, load.problem),
                 file=sys.stderr,
             )
         elif load.problem is not None:
             print(
-                "ERROR reading telemetry chain map from {}: {}; no schedules were changed.".format(
-                    station.name, load.problem
-                ),
+                "ERROR checking {}: {}; no schedules were changed.".format(station.name, load.problem),
                 file=sys.stderr,
             )
             sys.exit(1)

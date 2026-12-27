@@ -6,7 +6,7 @@ The suite is intentionally split into six groups:
 - placement limits checked over a fixed set of random schedules
 - the local and remote stations with processes faked, and output-path helpers
 - near-duplicate pass deduplication rules
-- the generated remote load script, run in a local bash with stub paths
+- the generated remote check and load scripts, run in a local bash with stub paths
   (skipped when bash is unavailable)
 """
 
@@ -519,21 +519,47 @@ class CoschedMainRoutingTests(unittest.TestCase):
         self.assertEqual(stations["remote-a"].loaded("chain"), ["4"])
         self.assertEqual(stations["remote-b"].loaded("chain"), ["6"])
 
-    def test_unreachable_remote_aborts_before_any_station_is_cleared(self):
+    def test_failed_check_aborts_before_any_station_is_cleared(self):
+        # Regression: only remote stations were checked, so a local station without
+        # mansched was cleared before the run failed.
+        for failing in [None, "remote-a", "remote-b"]:
+            with self.subTest(failing=failing):
+                cosched = load_cosched_module()
+                stations = make_stations(
+                    cosched, "remote-a", "remote-b", **{failing or "local": {"fail_at": "check"}}
+                )
+
+                result = run_with_stations(
+                    cosched,
+                    ["a.sched", "b.sched", "c.sched", "--remote-host", "remote-a", "--remote-host", "remote-b"],
+                    stations,
+                    channels=[["local-pass"], ["remote-a-pass"], ["remote-b-pass"]],
+                )
+
+                self.assertEqual(result.code, 1)
+                self.assertIn(
+                    "ERROR checking {}: check failed; no schedules were changed".format(stations[failing].name),
+                    result.err,
+                )
+                self.assertTrue(all(station.untouched for station in stations.values()))
+
+    def test_repeated_remote_host_is_rejected(self):
+        # Regression: both channels were loaded onto the same station, the second one
+        # clearing the first one's passes, and the run exited 0.
         cosched = load_cosched_module()
-        stations = make_stations(cosched, "remote-a", **{"remote-a": {"fail_at": "check"}})
-
-        result = run_with_stations(
-            cosched,
-            ["input1.sched", "input2.sched", "--remote-host", "remote-a"],
-            stations,
-            channels=[["local-pass"], ["remote-pass"]],
-        )
-
-        self.assertEqual(result.code, 1)
-        self.assertIn("check failed; no schedules were changed", result.err)
-        self.assertTrue(stations[None].untouched)
-        self.assertTrue(stations["remote-a"].untouched)
+        for mode in [["--fetch"], ["a.sched", "b.sched", "c.sched"]]:
+            with self.subTest(mode=mode):
+                stations = make_stations(cosched, "remote-a")
+                result = run_with_stations(
+                    cosched,
+                    mode + ["--remote-host", "remote-a", "--remote-host", "remote-a"],
+                    stations,
+                    channels=[["local-pass"], ["pass-1"], ["pass-2"]],
+                )
+                self.assertEqual(result.code, 2)
+                self.assertIn("--remote-host remote-a is given more than once", result.err)
+                result.scheduler.assert_not_called()
+                self.assertTrue(stations["remote-a"].untouched)
 
 
 class CoschedDelayRoundingTests(unittest.TestCase):
@@ -898,6 +924,26 @@ class CoschedPushAndIoTests(unittest.TestCase):
         with patch.object(cosched.subprocess, "run", run_mock), redirect_stderr(err):
             return station.prepare(passes), run_mock, err.getvalue()
 
+    def prepare_local(self, cosched, passes, config=None, missing=()):
+        """Prepare a load on LocalStation with a temporary system.config, or none.
+
+        missing lists binaries to report as absent. Returns the load and what was printed
+        to stderr.
+        """
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "system.config"
+            if config is not None:
+                path.write_text(config, encoding="utf-8")
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(cosched, "SYSTEM_CONFIG", str(path)))
+                stack.enter_context(patch.object(cosched, "_is_executable", lambda binary: binary not in missing))
+                run_mock = stack.enter_context(patch.object(cosched.subprocess, "run", Mock()))
+                stack.enter_context(redirect_stderr(err))
+                load = cosched.LocalStation(cosched.StationSettings()).prepare(passes)
+        run_mock.assert_not_called()
+        return load, err.getvalue()
+
     def test_local_load_clears_then_runs_mansched_once_per_pass(self):
         cosched = load_cosched_module()
         passes = [
@@ -905,20 +951,44 @@ class CoschedPushAndIoTests(unittest.TestCase):
             make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 2, sat="early"),
         ]
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
+        load, _ = self.prepare_local(cosched, passes)
 
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(cosched.os.path, "isfile", Mock(return_value=True)))
-            stack.enter_context(patch.object(cosched.os, "access", Mock(return_value=True)))
-            stack.enter_context(patch.object(cosched.subprocess, "run", run_mock))
-            stack.enter_context(redirect_stdout(io.StringIO()))
-
-            load = cosched.LocalStation(cosched.StationSettings()).prepare(passes)
-            run_mock.assert_not_called()
+        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
             load.run()
 
         self.assertEqual([c[0][0] for c in run_mock.call_args_list], [[cosched.CLEARSCHED]] + load.commands)
         self.assertIn("satellite=early", load.commands[0])
         self.assertIn("satellite=late", load.commands[1])
+
+    def test_local_station_without_clearsched_or_mansched_is_never_cleared(self):
+        # Regression: mansched was looked for only after clearsched had run, so a
+        # station without it was left with an empty schedule.
+        for binary in [CLEARSCHED_PATH, MANSCHED_PATH]:
+            with self.subTest(binary=binary):
+                cosched = load_cosched_module()
+                scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
+                load, _ = self.prepare_local(cosched, [scheduled], missing=[binary])
+                run_mock = Mock()
+
+                self.assertIn("not found or not executable: " + binary, load.problem)
+                with patch.object(cosched.subprocess, "run", run_mock):
+                    with self.assertRaises(RuntimeError):
+                        load.run()
+                run_mock.assert_not_called()
+
+    def test_local_station_without_a_usable_config_warns(self):
+        # Regression: the built-in chain numbers were used without any warning.
+        for config in [None, "[system]\nname = gs1\n", "not an ini file\n"]:
+            with self.subTest(config=config):
+                cosched = load_cosched_module()
+                scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, telem="ahrpt")
+
+                load, err = self.prepare_local(cosched, [scheduled], config=config)
+
+                self.assertIsNone(load.problem)
+                self.assertIn("chain=5", load.commands[0])
+                self.assertIn("on local station", err)
+                self.assertIn("using built-in defaults", err)
 
     def test_load_with_a_problem_refuses_to_run(self):
         cosched = load_cosched_module()
@@ -1021,6 +1091,26 @@ class CoschedPushAndIoTests(unittest.TestCase):
 
                 self.assertEqual("schedule is unknown" in str(exc.exception), unknown)
                 self.assertIn(stderr, str(exc.exception))
+
+    def test_local_station_uses_its_own_chain_numbers(self):
+        cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, telem="AHRPT")
+
+        load, err = self.prepare_local(cosched, [scheduled], config="[9]\ntelemetry.name = ahrpt\n")
+
+        self.assertIn("chain=9", load.commands[0])
+        self.assertEqual(err, "")
+
+    def test_mansched_commands_are_ordered_and_skip_zero_length_passes(self):
+        cosched = load_cosched_module()
+        late = make_pass(cosched, datetime(2099, 1, 1, 12, 20, 0), 120, 1, sat="late")
+        zero = make_pass(cosched, datetime(2099, 1, 1, 12, 10, 0), 0, 2, sat="zero")
+        early = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 3, sat="early")
+        commands = cosched.mansched_commands([late, zero, early], {"ahrpt": 7})
+        self.assertEqual(len(commands), 2)
+        self.assertIn("satellite=early", commands[0])
+        self.assertIn("chain=7", commands[0])
+        self.assertIn("satellite=late", commands[1])
 
     def test_unknown_telemetry_warns_and_uses_default_chain(self):
         cosched = load_cosched_module()
@@ -1199,6 +1289,50 @@ class CoschedRemoteLoadScriptTests(unittest.TestCase):
 
         self.assertEqual(proc.returncode, 0)
         self.assertEqual([line.split()[0] for line in calls], ["clearsched", "mansched", "mansched"])
+
+
+@unittest.skipIf(BASH is None, "bash is not available")
+class CoschedRemoteCheckScriptTests(unittest.TestCase):
+    """Run the generated remote station check in a local bash, with stub paths."""
+
+    def run_check(self, config, binaries):
+        """Run the check script where only the given binaries exist; return the process."""
+        cosched = load_cosched_module()
+        run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
+        with patch.object(cosched.subprocess, "run", run_mock), redirect_stderr(io.StringIO()):
+            cosched.RemoteStation("remote-a", cosched.StationSettings()).prepare([])
+        script = shlex.split(run_mock.call_args[0][0][-1])[-1]  # bash -c <script>
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for path in [CLEARSCHED_PATH, MANSCHED_PATH, cosched.SYSTEM_CONFIG]:
+                stub = Path(tmpdir) / Path(path).name
+                if path in binaries:
+                    stub.write_text("#!/bin/sh\n")
+                    stub.chmod(0o755)
+                elif path == cosched.SYSTEM_CONFIG and config is not None:
+                    stub.write_text(config)
+                self.assertIn(path, script)
+                script = script.replace(path, shlex.quote(stub.as_posix()))
+            return subprocess.run(
+                [BASH, "-c", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=60,
+            )
+
+    def test_check_prints_the_config_when_both_binaries_exist(self):
+        for config, output in [("[7]\ntelemetry.name = ahrpt\n",) * 2, (None, "")]:
+            with self.subTest(config=config):
+                proc = self.run_check(config, [CLEARSCHED_PATH, MANSCHED_PATH])
+                self.assertEqual((proc.returncode, proc.stdout), (0, output))
+
+    def test_check_fails_when_a_binary_is_missing(self):
+        for present, missing in [(CLEARSCHED_PATH, "mansched"), (MANSCHED_PATH, "clearsched")]:
+            with self.subTest(missing=missing):
+                proc = self.run_check("[7]\ntelemetry.name = ahrpt\n", [present])
+                self.assertEqual(proc.returncode, 127)
+                self.assertRegex(proc.stderr, "not found or not executable: .*/{}".format(missing))
 
 
 class CoschedCliGuardTests(unittest.TestCase):
@@ -1381,28 +1515,6 @@ class CoschedWriteSafetyTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     cosched.write_raw_schedule("local_station", "payload")
             self.assertEqual(target.read_text(encoding="utf-8"), "original")
-
-    def test_local_chain_numbers_are_read_when_a_load_is_prepared(self):
-        # Importing the script or creating a station must not read system.config.
-        cosched = load_cosched_module()
-        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, telem="AHRPT")
-        loader = Mock(return_value={"ahrpt": 9})
-        with patch.object(cosched, "load_telemetry_chain_map", loader):
-            station = cosched.LocalStation(cosched.StationSettings())
-            loader.assert_not_called()
-            load = station.prepare([scheduled])
-        self.assertIn("chain=9", load.commands[0])
-
-    def test_mansched_commands_are_ordered_and_skip_zero_length_passes(self):
-        cosched = load_cosched_module()
-        late = make_pass(cosched, datetime(2099, 1, 1, 12, 20, 0), 120, 1, sat="late")
-        zero = make_pass(cosched, datetime(2099, 1, 1, 12, 10, 0), 0, 2, sat="zero")
-        early = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 3, sat="early")
-        commands = cosched.mansched_commands([late, zero, early], {"ahrpt": 7})
-        self.assertEqual(len(commands), 2)
-        self.assertIn("satellite=early", commands[0])
-        self.assertIn("chain=7", commands[0])
-        self.assertIn("satellite=late", commands[1])
 
 
 if __name__ == "__main__":
