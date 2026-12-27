@@ -1,8 +1,9 @@
 """Regression tests for the coscheduler entrypoint and core scheduling helpers.
 
-The suite is intentionally split into five groups:
+The suite is intentionally split into six groups:
 - main() routing and push behavior in file and fetch modes
-- delay/rounding edge cases inside the scheduler
+- delay/rounding/minimum-duration edge cases inside the scheduler
+- placement limits checked over a fixed set of random schedules
 - push/IO helper behavior, including remote chain maps and batch timeouts
 - near-duplicate pass deduplication rules
 - the generated remote mansched batch script, run in a local bash with stub paths
@@ -12,6 +13,7 @@ The suite is intentionally split into five groups:
 import importlib.util
 import io
 import os
+import random
 import shlex
 import shutil
 import subprocess
@@ -19,7 +21,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -491,7 +493,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
 
     def test_negative_scheduling_params_rejected(self):
         cosched = load_cosched_module()
-        for flag in ["--gap", "--max-trim", "--max-start-delay", "--remote-batch-secs-per-pass"]:
+        for flag in ["--gap", "--max-trim", "--min-duration", "--max-start-delay", "--remote-batch-secs-per-pass"]:
             with self.subTest(flag=flag):
                 with ExitStack() as stack:
                     stack.enter_context(
@@ -915,6 +917,7 @@ class CoschedDelayRoundingTests(unittest.TestCase):
             gap_seconds=190,
             max_trim_seconds=180,
             max_start_delay=180,
+            min_duration_seconds=0,
         )
 
         self.assertEqual(unscheduled, [])
@@ -933,22 +936,25 @@ class CoschedDelayRoundingTests(unittest.TestCase):
         following.out_start = datetime(2099, 1, 1, 12, 13, 0)
         following.out_dur_s = 100
 
-        result = cosched._find_insertion(
-            [following],
-            inserted,
-            gap_seconds=190,
-            max_trim_10=180,
-            max_start_delay=180,
+        channel = cosched.ChannelSchedule(
+            gap_seconds=190, max_trim_seconds=180, max_start_delay=180, min_duration_seconds=0
         )
+        channel.passes.append(following)
 
-        self.assertIsNotNone(result)
-        insert_idx, adj_start, adj_dur, side_effects = result
-        self.assertEqual(insert_idx, 0)
-        self.assertEqual(adj_start, inserted.start)
-        self.assertEqual(adj_dur, 90)
-        self.assertEqual(side_effects, [])
+        fit = channel.find_insertion(inserted)
+        self.assertIsNotNone(fit)
+        self.assertFalse(fit.disturbs)
+        channel.place(inserted, fit)
 
-    def test_append_unschedules_previous_pass_trimmed_to_zero(self):
+        self.assertEqual([p.sat for p in channel.passes], ["inserted", "following"])
+        self.assertEqual(channel.passes[0].out_start, inserted.start)
+        self.assertEqual(channel.passes[0].out_dur_s, 90)
+        self.assertEqual(channel.passes[1].out_start, datetime(2099, 1, 1, 12, 13, 0))
+        self.assertEqual(channel.passes[1].out_dur_s, 100)
+
+    def test_append_never_evicts_the_previous_pass(self):
+        # A pass that only fits by trimming a placed pass to nothing is unscheduled
+        # instead, even with the minimum duration turned off.
         cosched = load_cosched_module()
         prev = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 100, 1, sat="prev")
         current = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 10), 100, 2, sat="current")
@@ -959,11 +965,12 @@ class CoschedDelayRoundingTests(unittest.TestCase):
             gap_seconds=190,
             max_trim_seconds=100,
             max_start_delay=180,
+            min_duration_seconds=0,
         )
 
-        self.assertEqual([p.sat for p in channels[0]], ["current"])
-        self.assertEqual(channels[0][0].out_start, datetime(2099, 1, 1, 12, 0, 10))
-        self.assertEqual([p.sat for p in unscheduled], ["prev"])
+        self.assertEqual([p.sat for p in channels[0]], ["prev"])
+        self.assertEqual(channels[0][0].out_dur_s, 100)
+        self.assertEqual([p.sat for p in unscheduled], ["current"])
         self.assertIsNone(unscheduled[0].out_start)
         self.assertIsNone(unscheduled[0].out_dur_s)
 
@@ -972,8 +979,66 @@ class CoschedDelayRoundingTests(unittest.TestCase):
             cosched.write_schedule(str(path), unscheduled)
             content = path.read_text(encoding="utf-8")
 
-        self.assertIn("12:00:00  01:40", content)
-        self.assertNotIn("12:00:00  00:00", content)
+        self.assertIn("12:00:10  01:40", content)
+
+    def test_lower_priority_pass_never_evicts_higher_priority_pass(self):
+        # Regression: the priority-1 pass used to be trimmed to zero and dropped for
+        # the priority-2 pass, which starts first but is placed second.
+        cosched = load_cosched_module()
+        high = make_pass(cosched, datetime(2099, 1, 1, 12, 5, 44), 157, 1, sat="high", pri=1)
+        low = make_pass(cosched, datetime(2099, 1, 1, 12, 5, 9), 298, 2, sat="low", pri=2)
+
+        channels, unscheduled = cosched.schedule_n_channels([high, low], n_channels=1)
+
+        self.assertEqual([p.sat for p in channels[0]], ["high"])
+        self.assertEqual(channels[0][0].out_dur_s, 150)
+        self.assertEqual([p.sat for p in unscheduled], ["low"])
+
+    def test_previous_pass_is_trimmed_to_the_minimum_duration_but_not_below(self):
+        # prev must shrink to 3:00 for a 12:03:10 start, and to 2:50 for 12:03:00.
+        for start, placed in [((12, 3, 10), True), ((12, 3, 0), False)]:
+            with self.subTest(start=start):
+                cosched = load_cosched_module()
+                prev = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 300, 1, sat="prev")
+                current = make_pass(cosched, datetime(2099, 1, 1, *start), 600, 2, sat="current")
+
+                channels, unscheduled = cosched.schedule_n_channels([prev, current], n_channels=1)
+
+                self.assertEqual([p.sat for p in channels[0]], ["prev", "current"] if placed else ["prev"])
+                self.assertEqual(channels[0][0].out_dur_s, 180 if placed else 300)
+                self.assertEqual(len(unscheduled), 0 if placed else 1)
+
+    def test_inserted_pass_is_trimmed_to_the_minimum_duration_but_not_below(self):
+        # The following pass has no delay left, so the inserted pass takes all the trimming.
+        for start, placed in [((12, 0, 0), True), ((12, 0, 10), False)]:
+            with self.subTest(start=start):
+                cosched = load_cosched_module()
+                channel = cosched.ChannelSchedule(
+                    gap_seconds=190, max_trim_seconds=180, max_start_delay=180, min_duration_seconds=180
+                )
+                following = make_pass(cosched, datetime(2099, 1, 1, 12, 3, 10), 600, 1, sat="following")
+                following.out_start = datetime(2099, 1, 1, 12, 6, 10)
+                following.out_dur_s = 600
+                channel.passes.append(following)
+                inserted = make_pass(cosched, datetime(2099, 1, 1, *start), 300, 2, sat="inserted")
+
+                fit = channel.find_insertion(inserted)
+
+                self.assertEqual(fit is not None, placed)
+                if placed:
+                    self.assertEqual(fit.dur_s, 180)
+
+    def test_pass_shorter_than_the_minimum_is_scheduled_but_never_trimmed(self):
+        cosched = load_cosched_module()
+        short = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 150, 1, sat="short")
+        # Fits only if "short" gives up 10 seconds.
+        blocked = make_pass(cosched, datetime(2099, 1, 1, 12, 2, 30), 600, 2, sat="blocked")
+
+        channels, unscheduled = cosched.schedule_n_channels([short, blocked], n_channels=1)
+
+        self.assertEqual([p.sat for p in channels[0]], ["short"])
+        self.assertEqual(channels[0][0].out_dur_s, 150)
+        self.assertEqual([p.sat for p in unscheduled], ["blocked"])
 
     def test_excluded_pass_on_all_channels_is_unscheduled(self):
         cosched = load_cosched_module()
@@ -999,15 +1064,12 @@ class CoschedDelayRoundingTests(unittest.TestCase):
         following_2.out_start = datetime(2099, 1, 1, 12, 9, 0)
         following_2.out_dur_s = 100
 
-        result = cosched._find_insertion(
-            [following_1, following_2],
-            inserted,
-            gap_seconds=190,
-            max_trim_10=0,
-            max_start_delay=180,
+        channel = cosched.ChannelSchedule(
+            gap_seconds=190, max_trim_seconds=0, max_start_delay=180, min_duration_seconds=0
         )
+        channel.passes.extend([following_1, following_2])
 
-        self.assertIsNone(result)
+        self.assertIsNone(channel.find_insertion(inserted))
 
     def test_append_trim_to_zero_falls_back_when_predecessor_blocks_delay_cap(self):
         # Regression: appending late-pri used to trim "second" to zero, remove it,
@@ -1025,6 +1087,7 @@ class CoschedDelayRoundingTests(unittest.TestCase):
             gap_seconds=190,
             max_trim_seconds=180,
             max_start_delay=180,
+            min_duration_seconds=0,
         )
 
         self.assertEqual(unscheduled, [])
@@ -1051,6 +1114,7 @@ class CoschedDelayRoundingTests(unittest.TestCase):
             gap_seconds=190,
             max_trim_seconds=180,
             max_start_delay=180,
+            min_duration_seconds=0,
         )
 
         self.assertEqual(unscheduled, [])
@@ -1061,7 +1125,7 @@ class CoschedDelayRoundingTests(unittest.TestCase):
         self.assertEqual(channels[0][2].out_start, datetime(2099, 1, 1, 12, 11, 0))
         self.assertEqual(channels[0][3].out_start, datetime(2099, 1, 1, 12, 16, 0))
 
-    def test_insertion_unschedules_previous_pass_trimmed_to_zero(self):
+    def test_insertion_never_evicts_the_previous_pass(self):
         cosched = load_cosched_module()
         prev = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 100, 1, sat="prev", pri=1)
         inserted = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 10), 100, 2, sat="inserted", pri=2)
@@ -1073,14 +1137,13 @@ class CoschedDelayRoundingTests(unittest.TestCase):
             gap_seconds=190,
             max_trim_seconds=100,
             max_start_delay=180,
+            min_duration_seconds=0,
         )
 
-        self.assertEqual([p.sat for p in channels[0]], ["inserted", "following"])
-        self.assertEqual(channels[0][0].out_start, datetime(2099, 1, 1, 12, 0, 10))
-        self.assertEqual(channels[0][1].out_start, datetime(2099, 1, 1, 12, 8, 0))
-        self.assertEqual([p.sat for p in unscheduled], ["prev"])
-        self.assertIsNone(unscheduled[0].out_start)
-        self.assertIsNone(unscheduled[0].out_dur_s)
+        self.assertEqual([p.sat for p in channels[0]], ["prev", "following"])
+        self.assertEqual(channels[0][0].out_dur_s, 100)
+        self.assertEqual(channels[0][1].out_start, datetime(2099, 1, 1, 12, 7, 0))
+        self.assertEqual([p.sat for p in unscheduled], ["inserted"])
 
     def test_append_does_not_evict_later_short_pass(self):
         # Regression: the append path treated the channel's last pass as the
@@ -1131,6 +1194,52 @@ class CoschedDelayRoundingTests(unittest.TestCase):
         self.assertEqual(channels[0][0].out_start, datetime(2099, 1, 1, 12, 8, 0))
         self.assertEqual(channels[0][0].out_dur_s, 100)
         self.assertEqual([p.sat for p in unscheduled], ["inserted"])
+
+
+class CoschedPlacementInvariantTests(unittest.TestCase):
+    """Check the placement limits on a fixed set of random schedules."""
+
+    def test_random_schedules_respect_every_limit(self):
+        cosched = load_cosched_module()
+        for seed in range(1500):
+            rng = random.Random(seed)
+            gap, max_trim, max_delay, min_duration = (
+                rng.choice(values)
+                for values in [(0, 60, 190), (0, 60, 180, 600), (10, 60, 180), (0, 180, 185, 300)]
+            )
+            passes = [
+                make_pass(
+                    cosched,
+                    datetime(2099, 1, 1, 12, 0, 0) + timedelta(seconds=rng.randint(0, 6000)),
+                    rng.randint(5, 900),
+                    idx,
+                    pri=rng.randint(1, 3),
+                )
+                for idx in range(rng.randint(2, 15))
+            ]
+
+            channels, unscheduled = cosched.schedule_n_channels(
+                passes,
+                n_channels=rng.randint(1, 3),
+                gap_seconds=gap,
+                max_trim_seconds=max_trim,
+                max_start_delay=max_delay,
+                min_duration_seconds=min_duration,
+            )
+
+            with self.subTest(seed=seed):
+                placed = [p for channel in channels for p in channel]
+                self.assertEqual(sorted(p.idx for p in placed + unscheduled), list(range(len(passes))))
+                for channel in channels:
+                    for prev, following in zip(channel, channel[1:]):
+                        prev_end = prev.out_start + timedelta(seconds=prev.out_dur_s)
+                        self.assertGreaterEqual((following.out_start - prev_end).total_seconds(), gap)
+                for p in placed:
+                    full = p.dur_s // 10 * 10
+                    self.assertEqual((p.out_start.second % 10, p.out_dur_s % 10), (0, 0))
+                    self.assertTrue(0 <= (p.out_start - p.start).total_seconds() <= max_delay)
+                    self.assertTrue(full - max_trim <= p.out_dur_s <= full)
+                    self.assertGreaterEqual(p.out_dur_s, min(full, max(10, min_duration)))
 
 
 class CoschedPushAndIoTests(unittest.TestCase):
@@ -1473,6 +1582,21 @@ class CoschedCliGuardTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as exc:
                         cosched.main()
                 self.assertEqual(exc.exception.code, 2)
+
+    def test_min_duration_option_reaches_the_scheduler(self):
+        for argv, expected in [([], 180), (["--min-duration", "240"], 240)]:
+            with self.subTest(argv=argv):
+                cosched = load_cosched_module()
+                schedule_n_channels = Mock(return_value=([[]], []))
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(sys, "argv", ["cosched.py", "input1.sched"] + argv))
+                    stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
+                    stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
+                    stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
+                    stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
+                    stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
+                    run_main(cosched)
+                self.assertEqual(schedule_n_channels.call_args[1]["min_duration_seconds"], expected)
 
     def test_extra_out_values_warn(self):
         cosched = load_cosched_module()
