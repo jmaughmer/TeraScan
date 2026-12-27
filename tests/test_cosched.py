@@ -933,20 +933,19 @@ class CoschedDelayRoundingTests(unittest.TestCase):
         following.out_start = datetime(2099, 1, 1, 12, 13, 0)
         following.out_dur_s = 100
 
-        result = cosched._find_insertion(
-            [following],
-            inserted,
-            gap_seconds=190,
-            max_trim_10=180,
-            max_start_delay=180,
-        )
+        channel = cosched.ChannelSchedule(gap_seconds=190, max_trim_seconds=180, max_start_delay=180)
+        channel.passes.append(following)
 
-        self.assertIsNotNone(result)
-        insert_idx, adj_start, adj_dur, side_effects = result
-        self.assertEqual(insert_idx, 0)
-        self.assertEqual(adj_start, inserted.start)
-        self.assertEqual(adj_dur, 90)
-        self.assertEqual(side_effects, [])
+        fit = channel.find_insertion(inserted)
+        self.assertIsNotNone(fit)
+        self.assertFalse(fit.disturbs)
+        channel.place(inserted, fit)
+
+        self.assertEqual([p.sat for p in channel.passes], ["inserted", "following"])
+        self.assertEqual(channel.passes[0].out_start, inserted.start)
+        self.assertEqual(channel.passes[0].out_dur_s, 90)
+        self.assertEqual(channel.passes[1].out_start, datetime(2099, 1, 1, 12, 13, 0))
+        self.assertEqual(channel.passes[1].out_dur_s, 100)
 
     def test_append_unschedules_previous_pass_trimmed_to_zero(self):
         cosched = load_cosched_module()
@@ -999,15 +998,10 @@ class CoschedDelayRoundingTests(unittest.TestCase):
         following_2.out_start = datetime(2099, 1, 1, 12, 9, 0)
         following_2.out_dur_s = 100
 
-        result = cosched._find_insertion(
-            [following_1, following_2],
-            inserted,
-            gap_seconds=190,
-            max_trim_10=0,
-            max_start_delay=180,
-        )
+        channel = cosched.ChannelSchedule(gap_seconds=190, max_trim_seconds=0, max_start_delay=180)
+        channel.passes.extend([following_1, following_2])
 
-        self.assertIsNone(result)
+        self.assertIsNone(channel.find_insertion(inserted))
 
     def test_append_trim_to_zero_falls_back_when_predecessor_blocks_delay_cap(self):
         # Regression: appending late-pri used to trim "second" to zero, remove it,

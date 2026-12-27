@@ -136,6 +136,7 @@ Change shebang to: #!/usr/bin/env /opt/rh/rh-python36/root/usr/bin/python3
 
 import argparse
 import configparser
+import copy
 import os
 import re
 import shlex
@@ -321,20 +322,6 @@ def start_delay_seconds(original_start: datetime, adjusted_start: datetime) -> i
     return int((adjusted_start - original_start).total_seconds())
 
 
-def scheduled_out_start(p: Pass) -> datetime:
-    """Return a scheduled pass start, asserting the pass has already been placed."""
-    if p.out_start is None:
-        raise RuntimeError("scheduled pass is missing out_start")
-    return p.out_start
-
-
-def scheduled_out_dur_s(p: Pass) -> int:
-    """Return a scheduled pass duration, asserting the pass has already been placed."""
-    if p.out_dur_s is None:
-        raise RuntimeError("scheduled pass is missing out_dur_s")
-    return p.out_dur_s
-
-
 def ceil_start_within_delay(
     original_start: datetime,
     earliest_start: datetime,
@@ -353,56 +340,6 @@ def latest_start_within_delay(original_start: datetime, max_start_delay: int) ->
     if latest_start < original_start:
         return None
     return latest_start
-
-
-def _remove_zero_duration_passes(ch_passes: List[Pass], unscheduled: List[Pass]) -> Set[int]:
-    """Remove zero-duration scheduled passes from a channel and record them as unscheduled."""
-    removed = []  # type: List[Pass]
-    removed_indices = set()  # type: Set[int]
-
-    for idx in range(len(ch_passes) - 1, -1, -1):
-        dur_s = scheduled_out_dur_s(ch_passes[idx])
-        if dur_s <= 0:
-            removed_pass = ch_passes.pop(idx)
-            removed_pass.out_start = None
-            removed_pass.out_dur_s = None
-            removed.append(removed_pass)
-            removed_indices.add(idx)
-
-    unscheduled.extend(reversed(removed))
-    return removed_indices
-
-
-def _earliest_start_after(
-    p: Pass,
-    prev: Optional[Pass],
-    gap_seconds: int,
-    max_start_delay: int,
-) -> Optional[datetime]:
-    """Return the earliest valid 10s-aligned start for p after prev, or None if the delay cap blocks it."""
-    if prev is None:
-        return ceil_start_within_delay(p.start, p.start, max_start_delay)
-    prev_end = scheduled_out_start(prev) + timedelta(seconds=scheduled_out_dur_s(prev))
-    return ceil_start_within_delay(
-        p.start,
-        max(p.start, prev_end + timedelta(seconds=gap_seconds)),
-        max_start_delay,
-    )
-
-
-def _normalized_start_for_position(
-    p: Pass,
-    ch_passes: List[Pass],
-    insert_idx: int,
-    gap_seconds: int,
-    max_start_delay: int,
-) -> datetime:
-    """Return the earliest valid start for p at insert_idx given the current channel state."""
-    prev = ch_passes[insert_idx - 1] if insert_idx > 0 else None
-    adjusted_start = _earliest_start_after(p, prev, gap_seconds, max_start_delay)
-    if adjusted_start is None:
-        raise RuntimeError("unable to normalize adjusted start within delay cap")
-    return adjusted_start
 
 
 def parse_schedule(path: str) -> List[Pass]:
@@ -522,175 +459,174 @@ def format_output_line(idx: int, state: str, pri: int, sat: str, telem: str, dt:
     )
 
 
-def _find_insertion(
-    ch_passes,        # type: List[Pass]
-    p,                # type: Pass
-    gap_seconds,      # type: int
-    max_trim_10,      # type: int
-    max_start_delay,  # type: int
-):
-    # type: (...) -> Optional[Tuple[int, datetime, int, List[Tuple[int, Optional[datetime], Optional[int]]]]]
-    """Find a valid mid-channel insertion position for pass p.
+class Fit:
+    """One way to fit a pass onto a ChannelSchedule, ready to hand to ChannelSchedule.place()."""
 
-    Tries each insertion index from 0 to len(ch_passes)-1 (appending after the last
-    pass is already handled by the primary loop and is therefore skipped here).  For
-    each candidate position the function:
+    def __init__(
+        self,
+        position,     # type: int
+        start,        # type: datetime
+        dur_s,        # type: int
+        adjustments,  # type: List[Tuple[int, Optional[datetime], Optional[int]]]
+    ):
+        self.position = position
+        self.start = start
+        self.dur_s = dur_s
+        # (index, new start or None, new duration or None) for each placed pass that must change
+        self.adjustments = adjustments
 
-    - Optionally trims the immediately preceding pass (within its remaining trim budget)
-      to create the required leading gap.
-    - Splits the trailing-gap adjustment between trimming the new pass's stop time and
-      delaying the first following pass's start time, so neither pass bears the full
-      cost.  The new pass's end is trimmed by the portion of the shortfall that cannot
-      be absorbed by the first following pass's remaining start-delay budget.  Falls back
-      to cascade-delaying following passes only when the combined budgets are exhausted.
+    @property
+    def disturbs(self) -> bool:
+        """True when already-placed passes have to be trimmed or delayed for this fit."""
+        return bool(self.adjustments)
 
-    Args:
-        ch_passes: Already-scheduled passes on this channel.
-        p: The candidate pass to insert.
-        gap_seconds: Minimum gap required between consecutive passes.
-        max_trim_10: Maximum duration trim allowed per pass (floored to 10 s).
-        max_start_delay: Maximum start delay allowed per pass.
 
-    Returns:
-        ``(insert_idx, adj_start, adj_dur, side_effects)`` when a valid position is
-        found, or ``None`` otherwise.  *side_effects* is a list of
-        ``(ch_idx, new_out_start_or_None, new_out_dur_s_or_None)`` describing in-place
-        changes to already-scheduled passes; a ``None`` field value means no change.
-        Positions that require no side effects (no disruption to already-scheduled passes)
-        are preferred over those that do; within each group the earliest adjusted start
-        wins, then longest duration.
+class ChannelSchedule:
+    """The passes placed on one channel, in time order, and the limits they must respect.
+
+    All the rules for fitting a pass around its neighbours live here: the gap, the
+    start-delay and trim caps, and 10-second rounding. find_append() and
+    find_insertion() only look; place() makes the change.
     """
-    adj_dur = floor_to_10s_seconds(p.dur_s)
-    if adj_dur <= 0:
-        return None
-    best = None  # type: Optional[Tuple[int, datetime, int, List]]
 
-    for j in range(len(ch_passes)):  # j=len (append) already tried by the main loop
-        p_prev = ch_passes[j - 1] if j > 0 else None
-        following = ch_passes[j:]
+    def __init__(self, gap_seconds: int, max_trim_seconds: int, max_start_delay: int):
+        self.passes = []  # type: List[Pass]
+        self._gap = timedelta(seconds=gap_seconds)
+        self._max_trim = floor_to_10s_seconds(max_trim_seconds)
+        self._max_start_delay = max_start_delay
 
-        side_effects = []  # type: List[Tuple[int, Optional[datetime], Optional[int]]]
+    def find_append(self, p: Pass) -> Optional[Fit]:
+        """Return the fit for p after the last placed pass, or None if it cannot go there."""
+        return self._fit_at(p, len(self.passes))
 
-        # --- Step 1: adjusted start for new pass, optionally trimming p_prev ---
-        if p_prev is None:
-            adj_start = ceil_start_within_delay(p.start, p.start, max_start_delay)
-            if adj_start is None:
-                continue
-        else:
-            p_prev_start = scheduled_out_start(p_prev)
-            p_prev_dur = scheduled_out_dur_s(p_prev)
-            prev_end = p_prev_start + timedelta(seconds=p_prev_dur)
-            min_start = prev_end + timedelta(seconds=gap_seconds)
-            adj_start = ceil_start_within_delay(p.start, max(p.start, min_start), max_start_delay)
-            if adj_start is not None:
-                pass
-            else:
-                latest_start = latest_start_within_delay(p.start, max_start_delay)
-                if latest_start is None:
-                    continue
-                adj_start = latest_start
-                if p_prev_start >= adj_start:
-                    continue  # p_prev is not a predecessor of p; never trim it
-                target_prev_end = adj_start - timedelta(seconds=gap_seconds)
-                target_prev_dur_raw = int((target_prev_end - p_prev_start).total_seconds())
-                target_prev_dur = max(0, floor_to_10s_seconds(target_prev_dur_raw))
-                min_prev_dur_allowed = max(0, floor_to_10s_seconds(p_prev.dur_s) - max_trim_10)
-                if target_prev_dur < min_prev_dur_allowed:
-                    continue  # can't trim p_prev enough
-                new_prev_dur = min(p_prev_dur, target_prev_dur)
-                if new_prev_dur <= 0:
-                    # Trimming p_prev to zero removes it from the channel; only
-                    # accept if p can still start after the pass that would
-                    # become its new predecessor within the delay cap.
-                    new_prev = ch_passes[j - 2] if j > 1 else None
-                    if _earliest_start_after(p, new_prev, gap_seconds, max_start_delay) is None:
-                        continue
-                side_effects.append((j - 1, None, new_prev_dur))
+    def find_insertion(self, p: Pass) -> Optional[Fit]:
+        """Return the best fit for p before an already-placed pass, or None if there is none.
 
-        if start_delay_seconds(p.start, adj_start) > max_start_delay:
-            continue
+        Fits that leave placed passes alone win, then the earliest start, then the
+        longest duration.
+        """
+        fits = [self._fit_at(p, position) for position in range(len(self.passes))]
+        return min(
+            (fit for fit in fits if fit is not None),
+            key=lambda fit: (fit.disturbs, fit.start, -fit.dur_s),
+            default=None,
+        )
 
-        # --- Step 2: create required trailing gap ---
-        # Split the gap deficit between trimming the new pass's stop time and delaying
-        # the first following pass's start, so neither pass bears the full cost.  The
-        # first following pass absorbs as much of the shortfall as its remaining
-        # start-delay budget allows; the new pass is trimmed for what remains.  If the
-        # cascade from delaying the first following pass exceeds any later pass's budget,
-        # fall back to cascade-delaying all following passes without trimming the new pass.
-        use_dur = adj_dur
-        new_end = adj_start + timedelta(seconds=use_dur)
-        feasible = True
-        prev_end_dt = new_end
+    def place(self, p: Pass, fit: Fit) -> List[Pass]:
+        """Place p using a fit found for the channel's current state; return any evicted passes."""
+        for index, new_start, new_dur_s in fit.adjustments:
+            if new_start is not None:
+                self.passes[index].out_start = new_start
+            if new_dur_s is not None:
+                self.passes[index].out_dur_s = new_dur_s
 
-        if following:
-            fp0 = following[0]
-            fp0_start = scheduled_out_start(fp0)
-            fp0_dur = scheduled_out_dur_s(fp0)
-            min_fp0_start = ceil_to_next_10s(new_end + timedelta(seconds=gap_seconds))
-            if fp0_start < min_fp0_start:
-                shortfall = int((min_fp0_start - fp0_start).total_seconds())
-                fp0_already_delayed = int((fp0_start - fp0.start).total_seconds())
-                fp0_avail_delay = max(0, max_start_delay - fp0_already_delayed)
+        position, start = fit.position, fit.start
+        evicted = []  # type: List[Pass]
+        if position > 0 and self.passes[position - 1].out_dur_s == 0:
+            # The predecessor was trimmed away, so p can start as soon as the pass
+            # before it allows. _open_leading_gap checked that this is possible.
+            position -= 1
+            removed = self.passes.pop(position)
+            removed.out_start = None
+            removed.out_dur_s = None
+            evicted.append(removed)
+            start = self._earliest_start(p, position)
 
-                # Give fp0 as much of the shortfall as its delay budget allows;
-                # trim the new pass's end for the remainder.
-                fp0_delay = min(shortfall, floor_to_10s_seconds(fp0_avail_delay))
-                remaining = shortfall - fp0_delay
-                trimmed_dur = floor_to_10s_seconds(adj_dur - remaining)
-                trim_amount = adj_dur - trimmed_dur
-                split_ok = trimmed_dur > 0 and trim_amount <= max_trim_10
+        placed = copy.copy(p)
+        placed.state = "sched"
+        placed.out_start = start
+        placed.out_dur_s = fit.dur_s
+        self.passes.insert(position, placed)
+        return evicted
 
-                split_side_effects = []
-                if split_ok and fp0_delay > 0:
-                    new_fp0_start = fp0_start + timedelta(seconds=fp0_delay)
-                    split_side_effects.append((j, new_fp0_start, None))
-                    # Cascade fp0's delay into fp1, fp2, ... as needed.
-                    prev_csc = new_fp0_start + timedelta(seconds=fp0_dur)
-                    for k, fp in enumerate(following[1:], start=1):
-                        fp_start = scheduled_out_start(fp)
-                        fp_dur = scheduled_out_dur_s(fp)
-                        min_fp_start = ceil_to_next_10s(prev_csc + timedelta(seconds=gap_seconds))
-                        if fp_start >= min_fp_start:
-                            break
-                        ad = int((fp_start - fp.start).total_seconds())
-                        en = int((min_fp_start - fp_start).total_seconds())
-                        if ad + en > max_start_delay:
-                            split_ok = False
-                            break
-                        split_side_effects.append((j + k, min_fp_start, None))
-                        prev_csc = min_fp_start + timedelta(seconds=fp_dur)
+    def _fit_at(self, p: Pass, position: int) -> Optional[Fit]:
+        """Return the fit for p at one position, or None if the limits rule it out."""
+        dur_s = floor_to_10s_seconds(p.dur_s)
+        if dur_s <= 0:
+            return None
+        leading = self._open_leading_gap(p, position)
+        if leading is None:
+            return None
+        start, trims = leading
+        trailing = self._open_trailing_gap(start, dur_s, position)
+        if trailing is None:
+            return None
+        dur_s, delays = trailing
+        return Fit(position, start, dur_s, trims + delays)
 
-                if split_ok:
-                    use_dur = trimmed_dur
-                    side_effects.extend(split_side_effects)
-                else:
-                    # Split infeasible; fall back to cascade-delaying following passes.
-                    for k, fp in enumerate(following):
-                        fp_start = scheduled_out_start(fp)
-                        fp_dur = scheduled_out_dur_s(fp)
-                        min_fp_start = ceil_to_next_10s(prev_end_dt + timedelta(seconds=gap_seconds))
-                        if fp_start >= min_fp_start:
-                            break  # sufficient gap; subsequent passes also unaffected
-                        already_delayed = int((fp_start - fp.start).total_seconds())
-                        extra_needed = int((min_fp_start - fp_start).total_seconds())
-                        if already_delayed + extra_needed > max_start_delay:
-                            feasible = False
-                            break
-                        side_effects.append((j + k, min_fp_start, None))
-                        prev_end_dt = min_fp_start + timedelta(seconds=fp_dur)
+    def _earliest_start(self, p: Pass, position: int) -> Optional[datetime]:
+        """Return p's earliest start after the pass before position, or None past the delay cap."""
+        earliest = p.start
+        if position > 0:
+            prev = self.passes[position - 1]
+            earliest = max(earliest, prev.out_start + timedelta(seconds=prev.out_dur_s) + self._gap)
+        return ceil_start_within_delay(p.start, earliest, self._max_start_delay)
 
-        if feasible:
-            # Prefer slots with no side effects (original times preserved),
-            # then earliest adjusted start, then longest duration.
-            key = (bool(side_effects), adj_start, -use_dur)
-            if best is None:
-                best = (j, adj_start, use_dur, side_effects)
-            else:
-                best_key = (bool(best[3]), best[1], -best[2])
-                if key < best_key:
-                    best = (j, adj_start, use_dur, side_effects)
+    def _open_leading_gap(self, p, position):
+        # type: (Pass, int) -> Optional[Tuple[datetime, List[Tuple[int, Optional[datetime], Optional[int]]]]]
+        """Return (start for p, adjustments), trimming the pass before it only if delay is not enough."""
+        start = self._earliest_start(p, position)
+        if start is not None:
+            return start, []
+        if position == 0:
+            return None
 
-    return best
+        start = latest_start_within_delay(p.start, self._max_start_delay)
+        prev = self.passes[position - 1]
+        if start is None or prev.out_start >= start:
+            return None  # prev does not come before p, so trimming it would not help
+        room = int((start - self._gap - prev.out_start).total_seconds())
+        new_dur_s = max(0, floor_to_10s_seconds(room))
+        if new_dur_s < floor_to_10s_seconds(prev.dur_s) - self._max_trim:
+            return None
+        if new_dur_s == 0 and self._earliest_start(p, position - 1) is None:
+            return None  # prev would be evicted, but the pass before it still blocks p
+        return start, [(position - 1, None, new_dur_s)]
+
+    def _open_trailing_gap(self, start, dur_s, position):
+        # type: (datetime, int, int) -> Optional[Tuple[int, List[Tuple[int, Optional[datetime], Optional[int]]]]]
+        """Return (duration for the new pass, adjustments) that clear the pass at position.
+
+        The following pass is delayed as far as its remaining delay budget allows and
+        the new pass is trimmed for the rest. If that breaks a limit, the new pass
+        keeps its duration and the following passes absorb the whole shortfall.
+        """
+        if position == len(self.passes):
+            return dur_s, []
+        following = self.passes[position]
+        clear_start = ceil_to_next_10s(start + timedelta(seconds=dur_s) + self._gap)
+        shortfall = start_delay_seconds(following.out_start, clear_start)
+        if shortfall <= 0:
+            return dur_s, []
+
+        budget = max(0, self._max_start_delay - start_delay_seconds(following.start, following.out_start))
+        delay = min(shortfall, floor_to_10s_seconds(budget))
+        trimmed_dur_s = floor_to_10s_seconds(dur_s - (shortfall - delay))
+        if trimmed_dur_s > 0 and dur_s - trimmed_dur_s <= self._max_trim:
+            delays = self._delay_from(position, following.out_start + timedelta(seconds=delay))
+            if delays is not None:
+                return trimmed_dur_s, delays
+
+        delays = self._delay_from(position, clear_start)
+        return None if delays is None else (dur_s, delays)
+
+    def _delay_from(self, position, earliest):
+        # type: (int, datetime) -> Optional[List[Tuple[int, Optional[datetime], Optional[int]]]]
+        """Return the delays that let the pass at position start no sooner than earliest.
+
+        Each delay cascades into the next pass until a gap absorbs it. Returns None if
+        any pass would go over the start-delay cap.
+        """
+        adjustments = []  # type: List[Tuple[int, Optional[datetime], Optional[int]]]
+        for index in range(position, len(self.passes)):
+            placed = self.passes[index]
+            if placed.out_start >= earliest:
+                break
+            if start_delay_seconds(placed.start, earliest) > self._max_start_delay:
+                return None
+            adjustments.append((index, earliest, None))
+            earliest = ceil_to_next_10s(earliest + timedelta(seconds=placed.out_dur_s) + self._gap)
+        return adjustments
 
 
 def schedule_n_channels(
@@ -730,9 +666,8 @@ def schedule_n_channels(
         out_dur_s fields, and unscheduled is a list of Pass objects that could not
         be placed on any channel (including passes whose start time is in the past).
     """
-    ch = [[] for _ in range(n_channels)]  # type: List[List[Pass]]
+    channels = [ChannelSchedule(gap_seconds, max_trim_seconds, max_start_delay) for _ in range(n_channels)]
     unscheduled = []  # type: List[Pass]
-    max_trim_10 = floor_to_10s_seconds(max_trim_seconds)
     now = datetime.now()
 
     # Process higher-priority passes first (lower pri number = higher priority);
@@ -743,152 +678,32 @@ def schedule_n_channels(
             unscheduled.append(p)
             continue
 
-        base_adj_dur = floor_to_10s_seconds(p.dur_s)
-        if base_adj_dur <= 0:
+        eligible = [
+            i for i in range(n_channels)
+            if not (channel_exclude_sats and p.sat.lower() in channel_exclude_sats[i])
+        ]
+        # Append wherever possible: earliest start, then longest duration, then lowest channel.
+        fits = [(i, channels[i].find_append(p)) for i in eligible]
+        best = min(
+            ((i, fit) for i, fit in fits if fit is not None),
+            key=lambda c: (c[1].start, -c[1].dur_s, c[0]),
+            default=None,
+        )
+        if best is None:
+            # No channel can append p; insert it, disturbing placed passes only if necessary.
+            fits = [(i, channels[i].find_insertion(p)) for i in eligible]
+            best = min(
+                ((i, fit) for i, fit in fits if fit is not None),
+                key=lambda c: (c[1].disturbs, c[1].start, -c[1].dur_s, c[0]),
+                default=None,
+            )
+        if best is None:
             unscheduled.append(p)
             continue
+        i, fit = best
+        unscheduled.extend(channels[i].place(p, fit))
 
-        candidates = []  # tuples: (i, adj_start, adj_dur, prev_new_dur_or_None)
-        for i in range(n_channels):
-            if channel_exclude_sats and p.sat.lower() in channel_exclude_sats[i]:
-                continue
-            prev = ch[i][-1] if ch[i] else None
-            adj_dur = base_adj_dur
-
-            if prev is None:
-                adj_start = ceil_start_within_delay(p.start, p.start, max_start_delay)
-                if adj_start is None:
-                    continue
-                candidates.append((i, adj_start, adj_dur, None))
-                continue
-
-            prev_start = scheduled_out_start(prev)
-            prev_dur = scheduled_out_dur_s(prev)
-            prev_end = prev_start + timedelta(seconds=prev_dur)
-            min_start = prev_end + timedelta(seconds=gap_seconds)
-
-            adj_start = ceil_start_within_delay(p.start, max(p.start, min_start), max_start_delay)
-            if adj_start is not None:
-                candidates.append((i, adj_start, adj_dur, None))
-            else:
-                latest_start = latest_start_within_delay(p.start, max_start_delay)
-                if latest_start is None:
-                    continue
-                adj_start = latest_start
-                if prev_start >= adj_start:
-                    # prev starts after p's latest allowed start, so it is not a
-                    # predecessor; trimming it would evict an unrelated pass.
-                    # Leave p to the insertion fallback.
-                    continue
-
-                target_prev_end = adj_start - timedelta(seconds=gap_seconds)
-                target_prev_dur_raw = int((target_prev_end - prev_start).total_seconds())
-                target_prev_dur = max(0, floor_to_10s_seconds(target_prev_dur_raw))
-
-                base_prev_dur = floor_to_10s_seconds(prev.dur_s)
-                min_prev_dur_allowed = max(0, base_prev_dur - max_trim_10)
-
-                if target_prev_dur < min_prev_dur_allowed:
-                    continue
-
-                new_prev_dur = min(prev_dur, target_prev_dur)
-                if new_prev_dur <= 0:
-                    # Trimming prev to zero removes it from the channel; only
-                    # accept if p can still start after the pass that would
-                    # become its new predecessor within the delay cap.
-                    new_prev = ch[i][-2] if len(ch[i]) > 1 else None
-                    if _earliest_start_after(p, new_prev, gap_seconds, max_start_delay) is None:
-                        continue
-                candidates.append((i, adj_start, adj_dur, new_prev_dur))
-
-        if not candidates:
-            # Greedy append failed on all channels; try inserting at an earlier
-            # position within each channel, adjusting surrounding passes as needed.
-            best_insert = None
-            for i in range(n_channels):
-                if channel_exclude_sats and p.sat.lower() in channel_exclude_sats[i]:
-                    continue
-                result = _find_insertion(ch[i], p, gap_seconds, max_trim_10, max_start_delay)
-                if result is None:
-                    continue
-                ins_idx, adj_start, adj_dur, side_effects = result
-                key = (bool(side_effects), adj_start, -adj_dur, i)
-                if best_insert is None:
-                    best_insert = (i, ins_idx, adj_start, adj_dur, side_effects)
-                else:
-                    best_key = (bool(best_insert[4]), best_insert[2], -best_insert[3], best_insert[0])
-                    if key < best_key:
-                        best_insert = (i, ins_idx, adj_start, adj_dur, side_effects)
-
-            if best_insert is None:
-                unscheduled.append(p)
-                continue
-
-            i, ins_idx, adj_start, adj_dur, side_effects = best_insert
-            for ch_idx, new_start, new_dur in side_effects:
-                if new_start is not None:
-                    ch[i][ch_idx].out_start = new_start
-                if new_dur is not None:
-                    ch[i][ch_idx].out_dur_s = new_dur
-            removed_indices = _remove_zero_duration_passes(ch[i], unscheduled)
-            ins_idx -= sum(1 for idx in removed_indices if idx < ins_idx)
-            if removed_indices:
-                adj_start = _normalized_start_for_position(p, ch[i], ins_idx, gap_seconds, max_start_delay)
-            q = Pass(
-                idx=p.idx,
-                state="sched",
-                pri=p.pri,
-                sat=p.sat,
-                telem=p.telem,
-                date_str=p.date_str,
-                doy=p.doy,
-                time_str=p.time_str,
-                dur_str=p.dur_str,
-                start=p.start,
-                dur_s=p.dur_s,
-                out_start=adj_start,
-                out_dur_s=adj_dur,
-            )
-            ch[i].insert(ins_idx, q)
-            continue
-
-        # Choose earliest start, then longer duration, then lower channel index
-        candidates.sort(key=lambda x: (x[1], -x[2], x[0]))
-        i, adj_start, adj_dur, prev_new_dur = candidates[0]
-
-        if prev_new_dur is not None:
-            prev = ch[i][-1]
-            prev_current_dur = scheduled_out_dur_s(prev)
-            if prev_new_dur < prev_current_dur:
-                prev.out_dur_s = prev_new_dur
-                removed_indices = _remove_zero_duration_passes(ch[i], unscheduled)
-                if removed_indices:
-                    adj_start = _normalized_start_for_position(
-                        p,
-                        ch[i],
-                        len(ch[i]),
-                        gap_seconds,
-                        max_start_delay,
-                    )
-
-        q = Pass(
-            idx=p.idx,
-            state="sched",
-            pri=p.pri,
-            sat=p.sat,
-            telem=p.telem,
-            date_str=p.date_str,
-            doy=p.doy,
-            time_str=p.time_str,
-            dur_str=p.dur_str,
-            start=p.start,
-            dur_s=p.dur_s,
-            out_start=adj_start,
-            out_dur_s=adj_dur,
-        )
-        ch[i].append(q)
-
-    return ch, unscheduled
+    return [channel.passes for channel in channels], unscheduled
 
 
 def _open_for_write(path: str):
