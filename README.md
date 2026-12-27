@@ -41,7 +41,7 @@ Run the regression tests (Python 3.6+) from the repository root with:
 python -m unittest discover -s tests
 ```
 
-Tests that run shell code (the `antenna_move_test.sh` tests and the `cosched.py` remote-batch script tests) need `bash`. They use stub commands and temporary files, so they don't need antenna hardware or TeraScan, and they are skipped when `bash` is not available.
+Tests that run shell code (the `antenna_move_test.sh` tests and the `cosched.py` remote load script tests) need `bash`. They use stub commands and temporary files, so they don't need antenna hardware or TeraScan, and they are skipped when `bash` is not available.
 
 ## License
 

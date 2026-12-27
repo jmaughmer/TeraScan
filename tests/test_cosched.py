@@ -6,7 +6,7 @@ The suite is intentionally split into six groups:
 - placement limits checked over a fixed set of random schedules
 - the local and remote stations with processes faked, and output-path helpers
 - near-duplicate pass deduplication rules
-- the generated remote mansched batch script, run in a local bash with stub paths
+- the generated remote load script, run in a local bash with stub paths
   (skipped when bash is unavailable)
 """
 
@@ -35,6 +35,7 @@ SCHEDULE_WITH_PASS = """#  state  pri  satel    telem       date    day    time 
 HEADER_ONLY_SCHEDULE = "#  state  pri  satel    telem       date    day    time    durat  post_process\n"
 CHAIN_MAP = {"ahrpt": 7}
 PROFILE_PATH = "/opt/terascan/etc/tscan.bash_profile"
+CLEARSCHED_PATH = "/opt/terascan/bin/clearsched"
 MANSCHED_PATH = "/opt/terascan/bin/mansched"
 
 
@@ -990,7 +991,9 @@ class CoschedPushAndIoTests(unittest.TestCase):
         self.assertIn("failed (exit 255): Permission denied", load.problem)
         self.assertEqual(len(load.commands), 1)
 
-    def test_remote_load_runs_the_prepared_commands(self):
+    def test_remote_load_clears_and_loads_in_one_ssh_session(self):
+        # Regression: clearsched and mansched used two SSH sessions, so when the second
+        # could not connect the station was left with an empty schedule.
         cosched = load_cosched_module()
         scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="metop-3")
         load, _, _ = self.prepare_remote(cosched, [scheduled], stdout="[7]\ntelemetry.name = ahrpt\n")
@@ -1000,8 +1003,24 @@ class CoschedPushAndIoTests(unittest.TestCase):
             load.run()
 
         self.assertIn("chain=7", load.commands[0])
-        self.assertIn(cosched.CLEARSCHED, run_mock.call_args_list[0][0][0][-1])
-        self.assertIn(cosched.shell_line(load.commands[0]), run_mock.call_args_list[-1][0][0][-1])
+        run_mock.assert_called_once()
+        remote_cmd = run_mock.call_args[0][0][-1]
+        self.assertLess(remote_cmd.index(cosched.CLEARSCHED), remote_cmd.index(cosched.shell_line(load.commands[0])))
+
+    def test_lost_connection_during_a_remote_load_reports_an_unknown_state(self):
+        for returncode, stderr, unknown in [(255, "", True), (255, "Broken pipe", True), (3, "clearsched failed", False)]:
+            with self.subTest(returncode=returncode, stderr=stderr):
+                cosched = load_cosched_module()
+                scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
+                load, _, _ = self.prepare_remote(cosched, [scheduled])
+                run_mock = Mock(return_value=Mock(returncode=returncode, stdout="", stderr=stderr))
+
+                with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+                    with self.assertRaises(RuntimeError) as exc:
+                        load.run()
+
+                self.assertEqual("schedule is unknown" in str(exc.exception), unknown)
+                self.assertIn(stderr, str(exc.exception))
 
     def test_unknown_telemetry_warns_and_uses_default_chain(self):
         cosched = load_cosched_module()
@@ -1014,7 +1033,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
         self.assertIn("chain={}".format(cosched.DEFAULT_CHAIN), commands[0])
         self.assertIn("no chain mapping for telemetry 'mystery'", err.getvalue())
 
-    def test_remote_mansched_batch_timeout_scales_with_pass_count(self):
+    def test_remote_load_timeout_scales_with_pass_count(self):
         # Regression: the whole remote batch shared one --timeout-secs budget, so a
         # long schedule could time out after clearsched had already emptied the host.
         cosched = load_cosched_module()
@@ -1029,22 +1048,20 @@ class CoschedPushAndIoTests(unittest.TestCase):
         with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
             load.run()
 
-        self.assertEqual(run_mock.call_args[1]["timeout"], 100 + 3 * 7)
+        self.assertEqual(run_mock.call_args[1]["timeout"], 2 * 100 + 3 * 7)
 
-    def test_remote_mansched_batch_timeout_error_reports_scaled_timeout(self):
+    def test_remote_load_timeout_reports_scaled_timeout_and_unknown_state(self):
         cosched = load_cosched_module()
         scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="metop-3")
         load, _, _ = self.prepare_remote(cosched, [scheduled])
-        run_mock = Mock(side_effect=[
-            Mock(returncode=0, stdout="", stderr=""),
-            subprocess.TimeoutExpired(cmd="ssh", timeout=130),
-        ])
+        run_mock = Mock(side_effect=subprocess.TimeoutExpired(cmd="ssh", timeout=250))
 
         with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError) as exc:
                 load.run()
 
-        self.assertIn("timed out after 130s on remote-a", str(exc.exception))
+        self.assertIn("timed out after 250s on remote-a", str(exc.exception))
+        self.assertIn("schedule is unknown", str(exc.exception))
 
     def test_station_options_reach_the_stations(self):
         cosched = load_cosched_module()
@@ -1103,15 +1120,15 @@ class CoschedDedupeTests(unittest.TestCase):
 
 
 @unittest.skipIf(BASH is None, "bash is not available")
-class CoschedRemoteBatchScriptTests(unittest.TestCase):
-    """Run the generated remote mansched script in a local bash.
+class CoschedRemoteLoadScriptTests(unittest.TestCase):
+    """Run the generated remote load script in a local bash.
 
-    The TeraScan profile and mansched paths are swapped for temp stubs, so these
-    tests never touch a real TeraScan installation.
+    The TeraScan profile, clearsched and mansched paths are swapped for temp stubs, so
+    these tests never touch a real TeraScan installation.
     """
 
-    def run_batch(self, profile_body, mansched_exit):
-        """Run a two-pass batch script; return (process, list of stub mansched calls)."""
+    def run_load(self, profile_body, clearsched_exit=0, mansched_exit=0):
+        """Run a two-pass load script; return (process, list of stub calls in order)."""
         cosched = load_cosched_module()
         passes = [
             make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="first"),
@@ -1128,17 +1145,20 @@ class CoschedRemoteBatchScriptTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             profile = Path(tmpdir) / "tscan.bash_profile"
-            calls = Path(tmpdir) / "mansched_calls"
-            mansched = Path(tmpdir) / "mansched"
+            calls = Path(tmpdir) / "calls"
             profile.write_text(profile_body)
-            mansched.write_text(
-                '#!/bin/sh\necho "$@" >> {}\nexit {}\n'.format(shlex.quote(calls.as_posix()), mansched_exit)
-            )
-            mansched.chmod(0o755)
             self.assertIn("source " + PROFILE_PATH, script)
-            self.assertIn(MANSCHED_PATH, script)
             script = script.replace("source " + PROFILE_PATH, "source " + shlex.quote(profile.as_posix()))
-            script = script.replace(MANSCHED_PATH, shlex.quote(mansched.as_posix()))
+            for path, exit_status in [(CLEARSCHED_PATH, clearsched_exit), (MANSCHED_PATH, mansched_exit)]:
+                stub = Path(tmpdir) / Path(path).name
+                stub.write_text(
+                    '#!/bin/sh\necho "{} $*" >> {}\nexit {}\n'.format(
+                        stub.name, shlex.quote(calls.as_posix()), exit_status
+                    )
+                )
+                stub.chmod(0o755)
+                self.assertIn(path, script)
+                script = script.replace(path, shlex.quote(stub.as_posix()))
             proc = subprocess.run(
                 [BASH, "-c", script],
                 stdout=subprocess.PIPE,
@@ -1149,29 +1169,36 @@ class CoschedRemoteBatchScriptTests(unittest.TestCase):
             call_lines = calls.read_text().splitlines() if calls.exists() else []
         return proc, call_lines
 
-    def test_batch_stops_before_mansched_when_profile_source_fails(self):
+    def test_load_stops_before_clearsched_when_profile_source_fails(self):
         # Regression: "source ... && set -e" skipped set -e when sourcing failed,
         # then ran every mansched line anyway.
-        proc, calls = self.run_batch("return 1\n", mansched_exit=0)
+        proc, calls = self.run_load("return 1\n")
 
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("failed to source", proc.stderr)
 
-    def test_batch_stops_at_first_failing_mansched(self):
-        proc, calls = self.run_batch("# profile stub\n", mansched_exit=3)
+    def test_load_stops_before_mansched_when_clearsched_fails(self):
+        proc, calls = self.run_load("# profile stub\n", clearsched_exit=4)
+
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual([line.split()[0] for line in calls], ["clearsched"])
+        self.assertIn("clearsched failed", proc.stderr)
+
+    def test_load_stops_at_first_failing_mansched(self):
+        proc, calls = self.run_load("# profile stub\n", mansched_exit=3)
 
         self.assertEqual(proc.returncode, 3)
-        self.assertEqual(len(calls), 1)
-        self.assertIn("satellite=first", calls[0])
+        self.assertEqual([line.split()[0] for line in calls], ["clearsched", "mansched"])
+        self.assertIn("satellite=first", calls[1])
 
-    def test_failing_command_inside_profile_does_not_abort_batch(self):
+    def test_failing_command_inside_profile_does_not_abort_load(self):
         # set -e is enabled only after the profile is sourced, so a failing command
-        # inside an otherwise successful profile must not stop the batch.
-        proc, calls = self.run_batch("false\nexport TSCAN_STUB=1\n", mansched_exit=0)
+        # inside an otherwise successful profile must not stop the load.
+        proc, calls = self.run_load("false\nexport TSCAN_STUB=1\n")
 
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual([line.split()[0] for line in calls], ["clearsched", "mansched", "mansched"])
 
 
 class CoschedCliGuardTests(unittest.TestCase):

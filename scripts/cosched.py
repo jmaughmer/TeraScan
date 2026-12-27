@@ -114,14 +114,15 @@ In both modes:
     10 seconds) are
     written to /tmp/cosched_not_scheduled in the same
   schedule file format.
-- Remote mansched submissions are batched per host into a single SSH session to reduce
-    connection overhead and timeout risk. The batch stops before any mansched runs if
-    the TeraScan profile cannot be sourced, and stops at the first failing mansched.
+- A remote station is cleared and loaded in a single SSH session, so no second
+    connection can fail once the station has been cleared. The session stops before clearsched if the TeraScan
+    profile cannot be sourced, and stops at the first failing clearsched or mansched. If
+    the connection is lost or times out, the error says that the station's state is unknown.
 
 All subprocess calls (clearsched, mansched, listsched, remote SSH) use
---timeout-secs (default: 120), except a remote mansched batch: because all of a host's
-mansched calls share one SSH session, it gets --timeout-secs plus
---remote-batch-secs-per-pass (default: 10) for each pass in the batch. SSH connection
+--timeout-secs (default: 120), except a remote load: because clearsched and all of a
+host's mansched calls share one SSH session, it gets --timeout-secs twice plus
+--remote-batch-secs-per-pass (default: 10) for each pass. SSH connection
 and keepalive behavior are configurable with --ssh-connect-timeout,
 --ssh-keepalive-interval, and --ssh-keepalive-count-max. Remote commands source
 /opt/terascan/etc/tscan.bash_profile before executing.
@@ -156,6 +157,7 @@ RESCHED = "/opt/terascan/bin/resched"       # resched binary path (fetch pre-ste
 CLEARSCHED = "/opt/terascan/bin/clearsched" # clearsched binary path
 MANSCHED = "/opt/terascan/bin/mansched"     # mansched binary path
 PROFILE = "/opt/terascan/etc/tscan.bash_profile"  # TeraScan environment for bash
+SSH_FAILED = 255  # ssh's own exit status when the connection fails or is lost
 SCHED_DIR = "/tmp"                           # directory for fetched .sched files
 SYSTEM_CONFIG = "/opt/terascan/pass/config/system.config"  # TeraScan system config
 DEFAULT_CHAIN = 1
@@ -782,15 +784,17 @@ def _read_output(argv: List[str], timeout: int, what: str) -> str:
     return proc.stdout
 
 
-def _run_step(argv: List[str], timeout: int, what: str, where: str = "") -> None:
-    """Run a command that changes a station, passing its stdout on to the operator."""
-    proc = _run_process(argv, timeout, what, where)
+def _finish_step(proc, what: str, note: str = "") -> None:
+    """Pass on the stdout of a command that changed a station; raise RuntimeError if it failed.
+
+    note is added to the end of the error.
+    """
     if proc.stdout:
         print(proc.stdout.strip())
     if proc.returncode != 0:
         err = proc.stderr.strip() if proc.stderr else ""
         raise RuntimeError(
-            "{} exited with status {}{}".format(what, proc.returncode, ": {}".format(err) if err else "")
+            "{} exited with status {}{}{}".format(what, proc.returncode, ": {}".format(err) if err else "", note)
         )
 
 
@@ -930,14 +934,14 @@ class LocalStation(Station):
         if not _is_executable(CLEARSCHED):
             raise RuntimeError("Command not found or not executable: {}".format(CLEARSCHED))
         print("Running: {}".format(CLEARSCHED))
-        _run_step([CLEARSCHED], timeout, "Command", ": {}".format(CLEARSCHED))
+        _finish_step(_run_process([CLEARSCHED], timeout, "Command", ": {}".format(CLEARSCHED)), "Command")
         print("Cleared terascan schedule")
 
         if not _is_executable(MANSCHED):
             raise RuntimeError("Command not found or not executable: {}".format(MANSCHED))
         for command in commands:
             print("Running:", " ".join(command))
-            _run_step(command, timeout, "mansched")
+            _finish_step(_run_process(command, timeout, "mansched"), "mansched")
 
 
 class RemoteStation(Station):
@@ -989,28 +993,32 @@ class RemoteStation(Station):
         return chain_map
 
     def _clear_and_load(self, commands: List[List[str]]) -> None:
-        where = " on {}".format(self._host)
-        clear = self._ssh("bash -lc " + shlex.quote("source {} && {}".format(PROFILE, shlex.quote(CLEARSCHED))))
-        print("Running:", " ".join(clear))
-        _run_step(clear, self._settings.timeout_secs, "remote clearsched", where)
-        print("Cleared remote terascan schedule")
-
-        # Stop before any mansched runs if the profile cannot be sourced, then enable
-        # errexit so the batch stops at the first failing mansched. set -e comes after
-        # the source so it does not apply to commands inside the TeraScan profile.
+        # One session does it all, so no second connection can fail once the station is empty.
+        # Stop before clearing if the profile cannot be sourced, then enable errexit so
+        # the script stops at the first failure. set -e comes after the source so it does
+        # not apply to commands inside the TeraScan profile.
         script = (
             "source {profile} || {{ echo 'failed to source {profile}' >&2; exit 1; }}\n"
             "set -e\n"
-        ).format(profile=PROFILE) + "\n".join(shell_line(command) for command in commands)
-        # Every pass shares this one SSH session, so the timeout grows with the batch.
-        # A fixed one could expire on a long schedule after the station was cleared.
-        timeout = self._settings.timeout_secs + len(commands) * self._settings.remote_batch_secs_per_pass
+            "{clearsched} || {{ status=$?; echo 'clearsched failed' >&2; exit $status; }}\n"
+        ).format(profile=PROFILE, clearsched=shlex.quote(CLEARSCHED))
+        script += "\n".join(shell_line(command) for command in commands)
+        # --timeout-secs each for clearsched and the mansched batch, plus an allowance per
+        # pass. A fixed timeout could expire on a long schedule after the station is cleared.
+        timeout = 2 * self._settings.timeout_secs + len(commands) * self._settings.remote_batch_secs_per_pass
         print(
-            "Running remote mansched batch for {} pass(es) on {} (timeout {}s)".format(
+            "Running remote clearsched and mansched batch for {} pass(es) on {} (timeout {}s)".format(
                 len(commands), self._host, timeout
             )
         )
-        _run_step(self._ssh("bash -lc " + shlex.quote(script)), timeout, "remote mansched", where)
+        unknown = "; the state of its schedule is unknown: it may be unchanged, cleared or partly loaded"
+        proc = _run_process(
+            self._ssh("bash -lc " + shlex.quote(script)),
+            timeout,
+            "remote load",
+            " on {}{}".format(self._host, unknown),
+        )
+        _finish_step(proc, "remote load", unknown if proc.returncode == SSH_FAILED else "")
 
     def _read(self, remote_cmd: str) -> str:
         return _read_output(self._ssh(remote_cmd), self._settings.timeout_secs, "ssh to {}".format(self._host))
@@ -1147,7 +1155,8 @@ def main(make_station=make_station):
         default=defaults.timeout_secs,
         help=(
             "Subprocess timeout in seconds for clearsched/mansched/listsched/ssh calls (default: 120). "
-            "A remote mansched batch also gets --remote-batch-secs-per-pass for each pass."
+            "Loading a remote station takes one ssh call, which gets twice this plus "
+            "--remote-batch-secs-per-pass for each pass."
         ),
     )
     ap.add_argument("--ssh-connect-timeout", type=int, default=defaults.ssh_connect_timeout, help="SSH connection timeout in seconds (default: 30)")
@@ -1158,7 +1167,7 @@ def main(make_station=make_station):
         type=int,
         default=defaults.remote_batch_secs_per_pass,
         help=(
-            "Extra timeout in seconds per pass for each remote mansched batch, added to --timeout-secs "
+            "Extra timeout in seconds per pass when loading a remote station, added to twice --timeout-secs "
             "(default: {})".format(defaults.remote_batch_secs_per_pass)
         ),
     )

@@ -4,7 +4,7 @@ Merges one or more TeraScan satellite pass schedule files, deduplicates overlapp
 
 A pass that has been placed on a channel is never removed to make room for another, and no pass is trimmed below `--min-duration`. Passes that no channel can take, and passes shorter than 10 seconds, are written to `/tmp/cosched_not_scheduled`.
 
-Remote scheduling is submitted in a single SSH batch per remote channel to reduce connection overhead and timeout risk on high-latency links. The batch stops before any `mansched` runs if the TeraScan profile cannot be sourced, and stops at the first `mansched` that fails.
+Each remote station is cleared and loaded in a single SSH session, so no second connection can fail once `clearsched` has emptied the station. The session stops before `clearsched` if the TeraScan profile cannot be sourced, and stops at the first `clearsched` or `mansched` that fails.
 
 ## Dependencies
 
@@ -62,11 +62,11 @@ Output paths in fetch mode follow the source each channel came from, not the cha
 | `--max-trim <int>` | `180` | Maximum total duration reduction (seconds) allowed per pass |
 | `--min-duration <int>` | `180` | Length (seconds) below which no pass is trimmed, rounded up to a 10-second step. Passes requested shorter than this are scheduled at full length and never trimmed. With `0`, passes can be trimmed down to 10 seconds, but never removed |
 | `--max-start-delay <int>` | `180` | Maximum start delay (seconds) allowed when pushing a pass later. Must be ≥ 10: start times are ceiled to 10-second boundaries, so an unaligned pass always needs up to 9 s of alignment delay |
-| `--timeout-secs <int>` | `120` | Timeout in seconds for each subprocess call (`listsched`, `clearsched`, `mansched`, `ssh`); remote `mansched` batches get more (see [Subprocess timeouts](#subprocess-timeouts)) |
+| `--timeout-secs <int>` | `120` | Timeout in seconds for each subprocess call (`listsched`, `clearsched`, `mansched`, `ssh`); loading a remote station gets more (see [Subprocess timeouts](#subprocess-timeouts)) |
 | `--ssh-connect-timeout <int>` | `30` | SSH connection timeout in seconds |
 | `--ssh-keepalive-interval <int>` | `30` | SSH `ServerAliveInterval` in seconds |
 | `--ssh-keepalive-count-max <int>` | `3` | SSH `ServerAliveCountMax` |
-| `--remote-batch-secs-per-pass <int>` | `10` | Extra timeout in seconds per pass for each remote `mansched` batch, added to `--timeout-secs` (must be ≥ 0) |
+| `--remote-batch-secs-per-pass <int>` | `10` | Extra timeout in seconds per pass when loading a remote station, added to twice `--timeout-secs` (must be ≥ 0) |
 | `--remote-host <host>` | — | Remote station as an SSH target (repeat for each station). File mode: push target for channel 2, 3, … in order. Fetch mode: also a schedule source |
 | `--exclude-sat <sat>` | — | Exclude a satellite from **all** channels (repeat for multiple) |
 | `--local-exclude-sat <sat>` | — | Exclude a satellite from the local target only (repeat for multiple) |
@@ -316,6 +316,8 @@ Unreadable input files, unwritable output paths (including paths that are pre-ex
 
 `clearsched` and `mansched` failures still abort the run immediately: channels pushed before the failure keep their new schedules, the failing station may be left partly loaded, and later channels keep their old schedules (see [Subprocess timeouts](#subprocess-timeouts)).
 
+If the SSH connection is lost or times out while a remote station is being loaded, `cosched.py` cannot tell how far the load got. The error then says that the state of the station's schedule is unknown: it may be unchanged, cleared or partly loaded, and commands already running there may still finish. Check it with `listsched` on that station before running again.
+
 `--dry-run` writes the channel output files and `/tmp/cosched_not_scheduled` as usual, then prints the exact `clearsched` + `mansched` commands each channel *would* run, in push order, without touching any station:
 
 ```
@@ -329,7 +331,7 @@ Passes with zero remaining duration are omitted from the plan (they would not be
 
 All calls to `listsched`, `clearsched`, `mansched`, and remote SSH commands (including reading each remote `system.config`) use `--timeout-secs` (default: 120).
 
-The one exception is the remote `mansched` batch. All of a remote host's passes are loaded in one SSH session, so a single 120-second budget would be shared by every `mansched` call, and a long schedule could time out after `clearsched` had already emptied that host. The batch timeout is therefore `--timeout-secs` + `--remote-batch-secs-per-pass` × number of passes. With the defaults, a 30-pass batch gets 120 + 10 × 30 = 420 seconds. Set `--remote-batch-secs-per-pass 0` to use the fixed `--timeout-secs` budget.
+The one exception is loading a remote station. `clearsched` and every `mansched` call share one SSH session, so with a single 120-second budget a long schedule could time out after `clearsched` had already emptied that station. The timeout is therefore 2 × `--timeout-secs` (one for `clearsched`, one for the `mansched` calls) + `--remote-batch-secs-per-pass` × number of passes. With the defaults, a 30-pass load gets 2 × 120 + 10 × 30 = 540 seconds. Set `--remote-batch-secs-per-pass 0` for a fixed 2 × `--timeout-secs`.
 
 SSH behavior is additionally controlled by:
 
