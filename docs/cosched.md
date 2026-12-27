@@ -2,7 +2,7 @@
 
 Merges one or more TeraScan satellite pass schedule files, deduplicates overlapping passes, and distributes the resulting passes across one or more gap-constrained output channels. In file mode, channel 1 is pushed locally via `clearsched` + `mansched` and additional channels are pushed over SSH according to `--remote-host`. In fetch mode, each successfully fetched channel is pushed back to the source it was fetched from, so partial fetch failures do not remap channels onto the wrong targets. A fetched schedule that contains only the header and no pass entries is treated as a failed fetch and is not scheduled.
 
-Passes whose effective duration would floor or trim to zero seconds are treated as unscheduled and written to `/tmp/cosched_not_scheduled` instead of remaining on an output channel.
+A pass that has been placed on a channel is never removed to make room for another, and no pass is trimmed below `--min-duration`. Passes that no channel can take, and passes shorter than 10 seconds, are written to `/tmp/cosched_not_scheduled`.
 
 Remote scheduling is submitted in a single SSH batch per remote channel to reduce connection overhead and timeout risk on high-latency links. The batch stops before any `mansched` runs if the TeraScan profile cannot be sourced, and stops at the first `mansched` that fails.
 
@@ -60,6 +60,7 @@ Output paths in fetch mode follow the source each channel came from, not the cha
 | `--out <path>` | `cosched_out_N` next to first input (`/tmp` in fetch mode) | Output path for channel N (repeat once per channel). In fetch mode, the first is the local schedule and each further one matches a `--remote-host` in order, even if some fetches fail |
 | `--gap <int>` | `190` | Minimum gap in seconds between consecutive passes on a channel |
 | `--max-trim <int>` | `180` | Maximum total duration reduction (seconds) allowed per pass |
+| `--min-duration <int>` | `180` | Length (seconds) below which no pass is trimmed, rounded up to a 10-second step. Passes requested shorter than this are scheduled at full length and never trimmed. With `0`, passes can be trimmed down to 10 seconds, but never removed |
 | `--max-start-delay <int>` | `180` | Maximum start delay (seconds) allowed when pushing a pass later. Must be ≥ 10: start times are ceiled to 10-second boundaries, so an unaligned pass always needs up to 9 s of alignment delay |
 | `--timeout-secs <int>` | `120` | Timeout in seconds for each subprocess call (`listsched`, `clearsched`, `mansched`, `ssh`); remote `mansched` batches get more (see [Subprocess timeouts](#subprocess-timeouts)) |
 | `--ssh-connect-timeout <int>` | `30` | SSH connection timeout in seconds |
@@ -143,12 +144,12 @@ Passes are assigned to channels using a **priority-first, earliest-start** greed
 3. For each pass, every eligible channel is evaluated for appending after its last scheduled pass:
    - If the required gap is already satisfied, the pass start is used as-is (ceiled to 10 s).
    - If the gap is short by ≤ `--max-start-delay`, the pass start is pushed forward.
-   - Otherwise, the previous pass's duration is trimmed (in 10-second steps) to create the gap. If trimming would exceed `--max-trim`, that channel is skipped.
+   - Otherwise, the previous pass's duration is trimmed (in 10-second steps) to create the gap. If trimming would exceed `--max-trim` or leave the previous pass shorter than `--min-duration`, that channel is skipped.
    - Only a pass that starts before the new pass's latest allowed start (original start + `--max-start-delay`) counts as the previous pass. If the channel's last pass starts later than that, it is never trimmed; the new pass is left to the insertion fallback in step 5.
-   - If trimming reduces the previous pass to zero seconds, that already-scheduled pass is removed from the channel and written to `/tmp/cosched_not_scheduled`.
+   - A placed pass is never removed. Priority decides which passes are placed first; a lower-priority pass may still trim or delay a higher-priority one within the limits.
 4. The channel that yields the **earliest adjusted start** is chosen; ties are broken by longest adjusted duration, then lowest channel index.
-5. If no channel can accept the pass via append, an **insertion fallback** is attempted: every position within every channel is tested, optionally trimming the preceding pass to create the required leading gap (again, only if it starts before the new pass's latest allowed start), and splitting the trailing-gap adjustment between trimming the new pass's stop time and delaying the first following pass's start, so neither pass bears the full cost. The first following pass absorbs as much of the shortfall as its remaining start-delay budget allows; the new pass is trimmed for the remainder. If cascading the first following pass's delay into later passes would exceed any later pass's start-delay budget, the algorithm falls back to cascade-delaying all following passes without trimming the new pass. If all channels reject all insertion positions, the pass is unscheduled. Insertion positions that require **no changes to already-scheduled passes** are preferred over those that modify surrounding passes; within each group the earliest adjusted start wins, then longest duration.
-6. If no insertion position is feasible on any channel, or if a pass would be reduced to zero duration after 10-second flooring/trim, the pass is written to `/tmp/cosched_not_scheduled`.
+5. If no channel can accept the pass via append, an **insertion fallback** is attempted: every position within every channel is tested, optionally trimming the preceding pass to create the required leading gap (again, only if it starts before the new pass's latest allowed start), and splitting the trailing-gap adjustment between trimming the new pass's stop time and delaying the first following pass's start, so neither pass bears the full cost. The first following pass absorbs as much of the shortfall as its remaining start-delay budget allows; the new pass is trimmed for the remainder, but not below `--min-duration`. If cascading the first following pass's delay into later passes would exceed any later pass's start-delay budget, the algorithm falls back to cascade-delaying all following passes without trimming the new pass. If all channels reject all insertion positions, the pass is unscheduled. Insertion positions that require **no changes to already-scheduled passes** are preferred over those that modify surrounding passes; within each group the earliest adjusted start wins, then longest duration.
+6. If no insertion position is feasible on any channel, or if a pass is shorter than 10 seconds and so floors to zero, the pass is written to `/tmp/cosched_not_scheduled`.
 7. Start times are rounded up to the nearest 10-second boundary; durations are rounded down to the nearest 10-second boundary.
 
 ## Channel-to-host mapping
@@ -210,7 +211,7 @@ Each channel is written as a text file using the same column layout as the input
 
 - Entries are renumbered from 1, pass states are normalized to `sched`, and no `post_process` value is written.
 - Start times are rounded up and durations rounded down to 10-second boundaries, then any scheduling adjustments are applied. For example, a pass requested at `19:15:05` for `13:12` is written as `19:15:10` for `13:10`.
-- Passes whose effective duration reaches zero are omitted from channel outputs and treated as unscheduled instead.
+- Passes shorter than 10 seconds floor to zero, so they are omitted from channel outputs and treated as unscheduled instead.
 - Output files (channels, `/tmp/cosched_not_scheduled`, and fetched `/tmp/*.sched` files) are created with a `0o077` umask (owner read/write only; files that already exist keep their previous mode) and are **never written through a pre-existing symlink**: if a target path is already a symlink the write is refused with `refusing to write through symlink: <path>` (a channel/unscheduled write failure exits `1`; a fetched-file write failure counts as that host's fetch failing), so another user on a shared `/tmp` cannot redirect these predictable file names.
 
 ### Unscheduled passes
@@ -218,11 +219,10 @@ Each channel is written as a text file using the same column layout as the input
 After each run, passes that were not placed on any channel are written to `/tmp/cosched_not_scheduled` in the same format, replacing the previous run's file. A pass ends up in this file when:
 
 - Its original start time is already in the past, **or**
-- Every channel rejects both the append attempt and all insertion positions because the required start delay would exceed `--max-start-delay` and/or trimming surrounding passes on every channel would exceed `--max-trim`, **or**
-- Its effective duration would be reduced to zero after 10-second flooring or trimming, **or**
-- It had already been placed, but was then trimmed to zero seconds as the previous pass of a later-processed pass.
+- Every channel rejects both the append attempt and all insertion positions because the required start delay would exceed `--max-start-delay` and/or trimming on every channel would exceed `--max-trim` or go below `--min-duration`, **or**
+- It is shorter than 10 seconds, so its duration floors to zero.
 
-In the last two cases, the unscheduled output preserves the original requested start time and duration.
+The unscheduled output always preserves the original requested start time and duration.
 
 ## Examples
 

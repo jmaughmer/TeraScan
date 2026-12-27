@@ -15,10 +15,12 @@ Scheduling rules:
     later is never trimmed to make room.
 - Do not reduce any pass's duration by more than --max-trim seconds in total
     relative to its original duration (default: 180 seconds).
-- Passes whose effective duration would be reduced to 0 seconds after 10-second
-    flooring/trim are treated as unscheduled and written to /tmp/cosched_not_scheduled.
-    This includes an already-scheduled previous pass that is trimmed to 0 seconds to
-    make room for a new pass.
+- Do not trim any pass below --min-duration seconds (default: 180). A pass requested
+    shorter than that is scheduled at full length and never trimmed.
+- A pass that has been placed is never removed to make room for another. It may still be
+    trimmed or delayed within the limits above, even for a lower-priority pass.
+- Passes shorter than 10 seconds floor to 0 seconds, so they are treated as unscheduled
+    and written to /tmp/cosched_not_scheduled.
 - When inserting a pass between two existing passes, the required trailing gap is created
     by splitting the adjustment between trimming the new pass's stop time and delaying the
     first following pass's start, so neither pass bears the full cost. The first following
@@ -48,7 +50,7 @@ Assumptions:
 
 Usage (file mode):
     cosched.py <input1> [<input2> ...] [--out <path>] [--out <path>] ... \
-        [--gap 190] [--max-trim 180] [--max-start-delay 180] \
+        [--gap 190] [--max-trim 180] [--min-duration 180] [--max-start-delay 180] \
         [--timeout-secs 120] [--ssh-connect-timeout 30] \
         [--ssh-keepalive-interval 30] [--ssh-keepalive-count-max 3] \
         [--remote-batch-secs-per-pass 10] \
@@ -107,8 +109,9 @@ In both modes:
     read over SSH before any schedule is changed. If a remote host cannot be reached at
     that point, the run aborts without clearing any station. Hosts whose channel has no
     passes to load are not contacted at all.
-- Passes that could not be placed on any channel (past passes, or passes blocked by gap/trim
-    constraints on all channels, or passes reduced to zero duration by flooring/trim) are
+- Passes that could not be placed on any channel (past passes, passes blocked by the gap,
+    trim, minimum-duration and start-delay limits on all channels, or passes shorter than
+    10 seconds) are
     written to /tmp/cosched_not_scheduled in the same
   schedule file format.
 - Remote mansched submissions are batched per host into a single SSH session to reduce
@@ -311,6 +314,11 @@ def floor_to_10s_seconds(x: int) -> int:
     return (x // 10) * 10
 
 
+def ceil_to_10s_seconds(x: int) -> int:
+    """Round an integer number of seconds up to the nearest 10-second boundary."""
+    return -(-x // 10) * 10
+
+
 def floor_to_prev_10s(dt: datetime) -> datetime:
     """Round a datetime down to the previous 10-second boundary."""
     base = dt.replace(microsecond=0)
@@ -485,15 +493,18 @@ class ChannelSchedule:
     """The passes placed on one channel, in time order, and the limits they must respect.
 
     All the rules for fitting a pass around its neighbours live here: the gap, the
-    start-delay and trim caps, and 10-second rounding. find_append() and
-    find_insertion() only look; place() makes the change.
+    start-delay and trim caps, the minimum duration, and 10-second rounding. A placed
+    pass may be trimmed or delayed within those limits but is never removed.
+    find_append() and find_insertion() only look; place() makes the change.
     """
 
-    def __init__(self, gap_seconds: int, max_trim_seconds: int, max_start_delay: int):
+    def __init__(self, gap_seconds: int, max_trim_seconds: int, max_start_delay: int, min_duration_seconds: int):
         self.passes = []  # type: List[Pass]
         self._gap = timedelta(seconds=gap_seconds)
         self._max_trim = floor_to_10s_seconds(max_trim_seconds)
         self._max_start_delay = max_start_delay
+        # At least one 10-second step, so trimming can never remove a pass entirely.
+        self._min_duration = max(10, ceil_to_10s_seconds(min_duration_seconds))
 
     def find_append(self, p: Pass) -> Optional[Fit]:
         """Return the fit for p after the last placed pass, or None if it cannot go there."""
@@ -512,43 +523,37 @@ class ChannelSchedule:
             default=None,
         )
 
-    def place(self, p: Pass, fit: Fit) -> List[Pass]:
-        """Place p using a fit found for the channel's current state; return any evicted passes."""
+    def place(self, p: Pass, fit: Fit) -> None:
+        """Place p using a fit found for the channel's current state."""
         for index, new_start, new_dur_s in fit.adjustments:
             if new_start is not None:
                 self.passes[index].out_start = new_start
             if new_dur_s is not None:
                 self.passes[index].out_dur_s = new_dur_s
 
-        position, start = fit.position, fit.start
-        evicted = []  # type: List[Pass]
-        if position > 0 and self.passes[position - 1].out_dur_s == 0:
-            # The predecessor was trimmed away, so p can start as soon as the pass
-            # before it allows. _open_leading_gap checked that this is possible.
-            position -= 1
-            removed = self.passes.pop(position)
-            removed.out_start = None
-            removed.out_dur_s = None
-            evicted.append(removed)
-            start = self._earliest_start(p, position)
-
         placed = copy.copy(p)
         placed.state = "sched"
-        placed.out_start = start
+        placed.out_start = fit.start
         placed.out_dur_s = fit.dur_s
-        self.passes.insert(position, placed)
-        return evicted
+        self.passes.insert(fit.position, placed)
+
+    def _shortest_allowed(self, p: Pass) -> int:
+        """Return the shortest duration p may be trimmed to.
+
+        A pass requested shorter than the minimum duration keeps its full length.
+        """
+        full_dur_s = floor_to_10s_seconds(p.dur_s)
+        return max(full_dur_s - self._max_trim, min(full_dur_s, self._min_duration))
 
     def _fit_at(self, p: Pass, position: int) -> Optional[Fit]:
         """Return the fit for p at one position, or None if the limits rule it out."""
-        dur_s = floor_to_10s_seconds(p.dur_s)
-        if dur_s <= 0:
+        if floor_to_10s_seconds(p.dur_s) <= 0:
             return None
         leading = self._open_leading_gap(p, position)
         if leading is None:
             return None
         start, trims = leading
-        trailing = self._open_trailing_gap(start, dur_s, position)
+        trailing = self._open_trailing_gap(p, start, position)
         if trailing is None:
             return None
         dur_s, delays = trailing
@@ -576,21 +581,20 @@ class ChannelSchedule:
         if start is None or prev.out_start >= start:
             return None  # prev does not come before p, so trimming it would not help
         room = int((start - self._gap - prev.out_start).total_seconds())
-        new_dur_s = max(0, floor_to_10s_seconds(room))
-        if new_dur_s < floor_to_10s_seconds(prev.dur_s) - self._max_trim:
+        new_dur_s = floor_to_10s_seconds(room)
+        if new_dur_s < self._shortest_allowed(prev):
             return None
-        if new_dur_s == 0 and self._earliest_start(p, position - 1) is None:
-            return None  # prev would be evicted, but the pass before it still blocks p
         return start, [(position - 1, None, new_dur_s)]
 
-    def _open_trailing_gap(self, start, dur_s, position):
-        # type: (datetime, int, int) -> Optional[Tuple[int, List[Tuple[int, Optional[datetime], Optional[int]]]]]
-        """Return (duration for the new pass, adjustments) that clear the pass at position.
+    def _open_trailing_gap(self, p, start, position):
+        # type: (Pass, datetime, int) -> Optional[Tuple[int, List[Tuple[int, Optional[datetime], Optional[int]]]]]
+        """Return (duration for p, adjustments) that clear the pass at position.
 
         The following pass is delayed as far as its remaining delay budget allows and
-        the new pass is trimmed for the rest. If that breaks a limit, the new pass
-        keeps its duration and the following passes absorb the whole shortfall.
+        p is trimmed for the rest. If that breaks a limit, p keeps its duration and the
+        following passes absorb the whole shortfall.
         """
+        dur_s = floor_to_10s_seconds(p.dur_s)
         if position == len(self.passes):
             return dur_s, []
         following = self.passes[position]
@@ -602,7 +606,7 @@ class ChannelSchedule:
         budget = max(0, self._max_start_delay - start_delay_seconds(following.start, following.out_start))
         delay = min(shortfall, floor_to_10s_seconds(budget))
         trimmed_dur_s = floor_to_10s_seconds(dur_s - (shortfall - delay))
-        if trimmed_dur_s > 0 and dur_s - trimmed_dur_s <= self._max_trim:
+        if trimmed_dur_s >= self._shortest_allowed(p):
             delays = self._delay_from(position, following.out_start + timedelta(seconds=delay))
             if delays is not None:
                 return trimmed_dur_s, delays
@@ -636,6 +640,7 @@ def schedule_n_channels(
     max_trim_seconds: int = 180,
     max_start_delay: int = 180,
     channel_exclude_sats: Optional[List[set]] = None,
+    min_duration_seconds: int = 180,
 ) -> Tuple[List[List[Pass]], List[Pass]]:
     """Assign passes to N channels while enforcing gaps, start delays, and trim limits.
 
@@ -659,6 +664,8 @@ def schedule_n_channels(
             channel_exclude_sats[i] is a set of lowercase satellite names that
             must not be assigned to channel i. A pass excluded from one channel
             may still be placed on a channel where it is not excluded.
+        min_duration_seconds: Length below which no pass is trimmed. Passes requested
+            shorter than this are scheduled at full length.
 
     Returns:
         A tuple of (channels, unscheduled) where channels is a list of n_channels
@@ -666,7 +673,10 @@ def schedule_n_channels(
         out_dur_s fields, and unscheduled is a list of Pass objects that could not
         be placed on any channel (including passes whose start time is in the past).
     """
-    channels = [ChannelSchedule(gap_seconds, max_trim_seconds, max_start_delay) for _ in range(n_channels)]
+    channels = [
+        ChannelSchedule(gap_seconds, max_trim_seconds, max_start_delay, min_duration_seconds)
+        for _ in range(n_channels)
+    ]
     unscheduled = []  # type: List[Pass]
     now = datetime.now()
 
@@ -701,7 +711,7 @@ def schedule_n_channels(
             unscheduled.append(p)
             continue
         i, fit = best
-        unscheduled.extend(channels[i].place(p, fit))
+        channels[i].place(p, fit)
 
     return [channel.passes for channel in channels], unscheduled
 
@@ -1258,6 +1268,7 @@ def main():
     )
     ap.add_argument("--gap", type=int, default=190, help="Minimum gap in seconds between passes on a channel (default: 190)")
     ap.add_argument("--max-trim", type=int, default=180, help="Maximum total duration reduction allowed per pass in seconds (default: 180)")
+    ap.add_argument("--min-duration", type=int, default=180, help="Never trim a pass below this many seconds; passes requested shorter keep their full length (default: 180)")
     ap.add_argument("--max-start-delay", type=int, default=180, help="Maximum start delay allowed for a pass in seconds (default: 180; minimum 10 because starts are ceiled to 10-second boundaries)")
     ap.add_argument(
         "--timeout-secs",
@@ -1357,6 +1368,8 @@ def main():
         ap.error("--gap must be >= 0")
     if args.max_trim < 0:
         ap.error("--max-trim must be >= 0")
+    if args.min_duration < 0:
+        ap.error("--min-duration must be >= 0")
     if args.max_start_delay < 10:
         ap.error(
             "--max-start-delay must be >= 10: start times are ceiled to 10-second boundaries, "
@@ -1508,6 +1521,7 @@ def main():
         max_trim_seconds=args.max_trim,
         max_start_delay=args.max_start_delay,
         channel_exclude_sats=channel_exclude_sats,
+        min_duration_seconds=args.min_duration,
     )
 
     # Apply per-satellite priority overrides to all scheduled passes
