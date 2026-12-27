@@ -1,12 +1,12 @@
 """Regression tests for the coscheduler entrypoint and core scheduling helpers.
 
 The suite is intentionally split into six groups:
-- main() routing and push behavior in file and fetch modes
+- main() routing and push behavior in file and fetch modes, on in-memory stations
 - delay/rounding/minimum-duration edge cases inside the scheduler
 - placement limits checked over a fixed set of random schedules
-- push/IO helper behavior, including remote chain maps and batch timeouts
+- the local and remote stations with processes faked, and output-path helpers
 - near-duplicate pass deduplication rules
-- the generated remote mansched batch script, run in a local bash with stub paths
+- the generated remote check and load scripts, run in a local bash with stub paths
   (skipped when bash is unavailable)
 """
 
@@ -23,7 +23,8 @@ import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -32,8 +33,9 @@ SCHEDULE_WITH_PASS = """#  state  pri  satel    telem       date    day    time 
  1  sched   3  metop-3   ahrpt    2026/04/17 107  19:08:50  12:50
 """
 HEADER_ONLY_SCHEDULE = "#  state  pri  satel    telem       date    day    time    durat  post_process\n"
-REMOTE_CHAIN_MAP = {"ahrpt": 7}
+CHAIN_MAP = {"ahrpt": 7}
 PROFILE_PATH = "/opt/terascan/etc/tscan.bash_profile"
+CLEARSCHED_PATH = "/opt/terascan/bin/clearsched"
 MANSCHED_PATH = "/opt/terascan/bin/mansched"
 
 
@@ -78,9 +80,105 @@ def make_pass(module, start, dur_s, idx, sat=None, telem="ahrpt", pri=1):
     )
 
 
-def chain_map_mock():
-    """Stand-in for fetch_remote_telemetry_chain_map so main() tests never open SSH."""
-    return Mock(return_value=REMOTE_CHAIN_MAP)
+class InMemoryStation:
+    """Stands in for a station in main() tests: it holds a schedule and records loads.
+
+    schedule is the text it was created with until a load clears it, then the list of
+    mansched calls loaded since. fail_at makes one step fail: "fetch", "check", "clear"
+    or "load" (at the first pass, after the station has been cleared).
+    """
+
+    def __init__(self, cosched, name, schedule=SCHEDULE_WITH_PASS, chain_map=None, fail_at=None):
+        self.name = name
+        self.original = schedule
+        self.schedule = schedule
+        self.times_prepared = 0
+        self._cosched = cosched
+        self._chain_map = chain_map or CHAIN_MAP
+        self._fail_at = fail_at
+
+    def fetch(self):
+        if self._fail_at == "fetch":
+            raise RuntimeError("fetch failed")
+        return self.schedule
+
+    def prepare(self, passes):
+        self.times_prepared += 1
+        commands = self._cosched.mansched_commands(passes, self._chain_map)
+        return self._cosched.Load(
+            commands, self._clear_and_load, "check failed" if self._fail_at == "check" else None
+        )
+
+    def _clear_and_load(self, commands):
+        if self._fail_at == "clear":
+            raise RuntimeError("clear failed")
+        self.schedule = []
+        for command in commands:
+            if self._fail_at == "load":
+                raise RuntimeError("load failed")
+            self.schedule.append(command)
+
+    @property
+    def untouched(self):
+        return self.schedule is self.original
+
+    def loaded(self, field="satellite"):
+        """Return one mansched argument of every loaded pass, in load order."""
+        return [arg.split("=", 1)[1] for command in self.schedule for arg in command if arg.startswith(field + "=")]
+
+
+def make_stations(cosched, *hosts, **options):
+    """Return a local InMemoryStation (key None) plus one per host.
+
+    options gives keyword arguments for single stations by host, with "local" for the
+    local one, for example make_stations(cosched, "remote_a", local={"fail_at": "fetch"}).
+    """
+    return {
+        host: InMemoryStation(cosched, host or "local station", **options.get(host or "local", {}))
+        for host in (None,) + hosts
+    }
+
+
+def run_with_stations(cosched, argv, stations, channels):
+    """Run main() on in-memory stations with a fixed scheduler result.
+
+    channels lists the satellites placed on each channel. Returns the exit code, output,
+    station settings, scheduler arguments, output files (path -> satellites) and fetched
+    file labels.
+    """
+    result = SimpleNamespace(code=0, settings=None, written={}, labels=[])
+    scheduled = [
+        [make_pass(cosched, datetime(2099, 1, 1, 12 + n, 0, 0), 600, n, sat=sat) for n, sat in enumerate(sats)]
+        for sats in channels
+    ]
+    result.scheduler = Mock(return_value=(scheduled, []))
+
+    def make_station(host, settings):
+        result.settings = settings
+        return stations[host]
+
+    def write_schedule(path, passes):
+        result.written[path] = [p.sat for p in passes]
+
+    def write_raw_schedule(label, content):
+        result.labels.append(label)
+        return "/tmp/{}.sched".format(label)
+
+    out, err = io.StringIO(), io.StringIO()
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sys, "argv", ["cosched.py"] + argv))
+        stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
+        stack.enter_context(patch.object(cosched, "schedule_n_channels", result.scheduler))
+        stack.enter_context(patch.object(cosched, "write_schedule", write_schedule))
+        stack.enter_context(patch.object(cosched, "write_raw_schedule", write_raw_schedule))
+        stack.enter_context(redirect_stdout(out))
+        stack.enter_context(redirect_stderr(err))
+        try:
+            cosched.main(make_station)
+        except SystemExit as exc:
+            result.code = exc.code
+    result.out, result.err = out.getvalue(), err.getvalue()
+    return result
 
 
 def run_main(module):
@@ -99,128 +197,46 @@ class CoschedMainRoutingTests(unittest.TestCase):
 
     def test_fetch_mode_preserves_remote_targets_when_local_fetch_fails(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["remote-a-pass"],
-            ["remote-b-pass"],
-        ], []))
+        stations = make_stations(cosched, "remote-a", "remote-b", local={"fail_at": "fetch"})
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "--fetch",
-                        "--remote-host",
-                        "remote-a",
-                        "--remote-host",
-                        "remote-b",
-                    ],
-                )
-            )
-            stack.enter_context(
-                patch.object(cosched, "fetch_local_schedule", Mock(side_effect=RuntimeError("local fetch failed")))
-            )
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "fetch_remote_schedule",
-                    Mock(side_effect=lambda host: SCHEDULE_WITH_PASS),
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "write_raw_schedule",
-                    Mock(side_effect=lambda label, content: "/tmp/{}.sched".format(label)),
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            clear_local = stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            clear_remote = stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
-            )
-
-            run_main(cosched)
-
-        clear_local.assert_not_called()
-        push_local.assert_not_called()
-        self.assertEqual(schedule_n_channels.call_args[1]["n_channels"], 2)
-        self.assertEqual(clear_remote.call_args_list, [call("remote-a"), call("remote-b")])
-        self.assertEqual(
-            push_remote.call_args_list,
-            [
-                call(["remote-a-pass"], "remote-a", chain_map=REMOTE_CHAIN_MAP),
-                call(["remote-b-pass"], "remote-b", chain_map=REMOTE_CHAIN_MAP),
-            ],
+        result = run_with_stations(
+            cosched,
+            ["--fetch", "--remote-host", "remote-a", "--remote-host", "remote-b"],
+            stations,
+            channels=[["remote-a-pass"], ["remote-b-pass"]],
         )
+
+        self.assertEqual(result.code, 0)
+        self.assertEqual(result.scheduler.call_args[1]["n_channels"], 2)
+        self.assertTrue(stations[None].untouched)
+        self.assertEqual(stations["remote-a"].loaded(), ["remote-a-pass"])
+        self.assertEqual(stations["remote-b"].loaded(), ["remote-b-pass"])
 
     def test_fetch_mode_uses_remote_exclusions_for_surviving_remote_channels(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["remote-a-pass"],
-            ["remote-b-pass"],
-        ], []))
+        stations = make_stations(cosched, "remote-a", "remote-b", local={"fail_at": "fetch"})
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "--fetch",
-                        "--remote-host",
-                        "remote-a",
-                        "--remote-host",
-                        "remote-b",
-                        "--local-exclude-sat",
-                        "local-only",
-                        "--remote-exclude-sat",
-                        "remote-only",
-                        "--exclude-sat",
-                        "global-only",
-                    ],
-                )
-            )
-            stack.enter_context(
-                patch.object(cosched, "fetch_local_schedule", Mock(side_effect=RuntimeError("local fetch failed")))
-            )
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "fetch_remote_schedule",
-                    Mock(side_effect=lambda host: SCHEDULE_WITH_PASS),
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "write_raw_schedule",
-                    Mock(side_effect=lambda label, content: "/tmp/{}.sched".format(label)),
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-
-            run_main(cosched)
+        result = run_with_stations(
+            cosched,
+            [
+                "--fetch",
+                "--remote-host",
+                "remote-a",
+                "--remote-host",
+                "remote-b",
+                "--local-exclude-sat",
+                "local-only",
+                "--remote-exclude-sat",
+                "remote-only",
+                "--exclude-sat",
+                "global-only",
+            ],
+            stations,
+            channels=[["remote-a-pass"], ["remote-b-pass"]],
+        )
 
         self.assertEqual(
-            schedule_n_channels.call_args[1]["channel_exclude_sats"],
+            result.scheduler.call_args[1]["channel_exclude_sats"],
             [
                 {"global-only", "remote-only"},
                 {"global-only", "remote-only"},
@@ -229,267 +245,91 @@ class CoschedMainRoutingTests(unittest.TestCase):
 
     def test_fetch_mode_skips_header_only_remote_schedule(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["local-pass"],
-            ["remote-pass"],
-        ], []))
+        stations = make_stations(
+            cosched, "remote-a", "remote-b", **{"remote-a": {"schedule": HEADER_ONLY_SCHEDULE}}
+        )
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "--fetch",
-                        "--remote-host",
-                        "remote-a",
-                        "--remote-host",
-                        "remote-b",
-                    ],
-                )
-            )
-            stack.enter_context(
-                patch.object(cosched, "fetch_local_schedule", Mock(return_value=SCHEDULE_WITH_PASS))
-            )
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "fetch_remote_schedule",
-                    Mock(side_effect=[HEADER_ONLY_SCHEDULE, SCHEDULE_WITH_PASS]),
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "write_raw_schedule",
-                    Mock(side_effect=lambda label, content: "/tmp/{}.sched".format(label)),
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            clear_local = stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            clear_remote = stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
-            )
+        result = run_with_stations(
+            cosched,
+            ["--fetch", "--remote-host", "remote-a", "--remote-host", "remote-b"],
+            stations,
+            channels=[["local-pass"], ["remote-pass"]],
+        )
 
-            run_main(cosched)
-
-        self.assertEqual(schedule_n_channels.call_args[1]["n_channels"], 2)
-        clear_local.assert_called_once_with()
-        push_local.assert_called_once_with(["local-pass"])
-        clear_remote.assert_called_once_with("remote-b")
-        push_remote.assert_called_once_with(["remote-pass"], "remote-b", chain_map=REMOTE_CHAIN_MAP)
+        self.assertEqual(result.code, 0)
+        self.assertEqual(result.scheduler.call_args[1]["n_channels"], 2)
+        self.assertEqual(stations[None].loaded(), ["local-pass"])
+        self.assertTrue(stations["remote-a"].untouched)
+        self.assertEqual(stations["remote-b"].loaded(), ["remote-pass"])
 
     def test_fetch_mode_uses_unique_raw_schedule_labels_for_colliding_sources(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["local-pass"],
-            ["remote-a-pass"],
-            ["remote-b-pass"],
-        ], []))
+        # Both hosts become "remote_ops_station-a" once sanitized.
+        stations = make_stations(cosched, "ops@station-a", "ops_station-a")
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "--fetch",
-                        "--remote-host",
-                        "ops@station-a:2222",
-                        "--remote-host",
-                        "station-a",
-                    ],
-                )
-            )
-            stack.enter_context(
-                patch.object(cosched.socket, "gethostname", Mock(return_value="station-a"))
-            )
-            stack.enter_context(
-                patch.object(cosched, "fetch_local_schedule", Mock(return_value=SCHEDULE_WITH_PASS))
-            )
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "fetch_remote_schedule",
-                    Mock(side_effect=lambda host: SCHEDULE_WITH_PASS),
-                )
-            )
-            write_raw = stack.enter_context(
-                patch.object(
-                    cosched,
-                    "write_raw_schedule",
-                    Mock(side_effect=lambda label, content: "/tmp/{}.sched".format(label)),
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            clear_local = stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            clear_remote = stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
+        with patch.object(cosched.socket, "gethostname", Mock(return_value="station-a")):
+            result = run_with_stations(
+                cosched,
+                ["--fetch", "--remote-host", "ops@station-a", "--remote-host", "ops_station-a"],
+                stations,
+                channels=[["local-pass"], ["remote-a-pass"], ["remote-b-pass"]],
             )
 
-            run_main(cosched)
-
-        # c[0] is the positional-args tuple; call.args needs Python 3.8+.
-        labels = [c[0][0] for c in write_raw.call_args_list]
-        self.assertEqual(len(labels), 3)
-        self.assertEqual(len(set(labels)), 3)
-        self.assertEqual(schedule_n_channels.call_args[1]["n_channels"], 3)
-        clear_local.assert_called_once_with()
-        push_local.assert_called_once_with(["local-pass"])
         self.assertEqual(
-            clear_remote.call_args_list,
-            [call("ops@station-a:2222"), call("station-a")],
+            result.labels, ["local_station-a", "remote_ops_station-a", "remote_ops_station-a_2"]
         )
-        self.assertEqual(
-            push_remote.call_args_list,
-            [
-                call(["remote-a-pass"], "ops@station-a:2222", chain_map=REMOTE_CHAIN_MAP),
-                call(["remote-b-pass"], "station-a", chain_map=REMOTE_CHAIN_MAP),
-            ],
-        )
+        self.assertEqual(result.scheduler.call_args[1]["n_channels"], 3)
+        self.assertEqual(stations[None].loaded(), ["local-pass"])
+        self.assertEqual(stations["ops@station-a"].loaded(), ["remote-a-pass"])
+        self.assertEqual(stations["ops_station-a"].loaded(), ["remote-b-pass"])
 
     def test_file_mode_keeps_local_then_remote_mapping(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["local-pass"],
-            ["remote-pass"],
-        ], []))
+        stations = make_stations(cosched, "remote-a")
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "input2.sched",
-                        "--remote-host",
-                        "remote-a",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            clear_local = stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            clear_remote = stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
-            )
+        result = run_with_stations(
+            cosched,
+            ["input1.sched", "input2.sched", "--remote-host", "remote-a"],
+            stations,
+            channels=[["local-pass"], ["remote-pass"]],
+        )
 
-            run_main(cosched)
-
-        self.assertEqual(schedule_n_channels.call_args[1]["n_channels"], 2)
-        clear_local.assert_called_once_with()
-        push_local.assert_called_once_with(["local-pass"])
-        clear_remote.assert_called_once_with("remote-a")
-        push_remote.assert_called_once_with(["remote-pass"], "remote-a", chain_map=REMOTE_CHAIN_MAP)
+        self.assertEqual(result.code, 0)
+        self.assertEqual(result.scheduler.call_args[1]["n_channels"], 2)
+        self.assertEqual(stations[None].loaded(), ["local-pass"])
+        self.assertEqual(stations["remote-a"].loaded(), ["remote-pass"])
 
     def test_file_mode_aborts_after_local_clear_failure(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["local-pass"],
-            ["remote-pass"],
-        ], []))
+        stations = make_stations(cosched, "remote-a", local={"fail_at": "clear"})
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "input2.sched",
-                        "--remote-host",
-                        "remote-a",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            clear_local = stack.enter_context(
-                patch.object(cosched, "clear_tschedule", Mock(side_effect=RuntimeError("local clear failed")))
-            )
-            push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            clear_remote = stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
-            )
+        result = run_with_stations(
+            cosched,
+            ["input1.sched", "input2.sched", "--remote-host", "remote-a"],
+            stations,
+            channels=[["local-pass"], ["remote-pass"]],
+        )
 
-            with self.assertRaises(SystemExit) as exc:
-                run_main(cosched)
-
-        self.assertEqual(exc.exception.code, 1)
-        clear_local.assert_called_once_with()
-        push_local.assert_not_called()
-        clear_remote.assert_not_called()
-        push_remote.assert_not_called()
+        self.assertEqual(result.code, 1)
+        self.assertIn("ERROR pushing channel 1: clear failed", result.err)
+        self.assertTrue(stations[None].untouched)
+        self.assertTrue(stations["remote-a"].untouched)
 
     def test_file_mode_aborts_after_local_mansched_failure(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["local-pass"],
-            ["remote-pass"],
-        ], []))
+        stations = make_stations(cosched, "remote-a", local={"fail_at": "load"})
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "input2.sched",
-                        "--remote-host",
-                        "remote-a",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            clear_local = stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            push_local = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_mansched", Mock(side_effect=RuntimeError("mansched failed")))
-            )
-            clear_remote = stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
-            )
+        result = run_with_stations(
+            cosched,
+            ["input1.sched", "input2.sched", "--remote-host", "remote-a"],
+            stations,
+            channels=[["local-pass"], ["remote-pass"]],
+        )
 
-            with self.assertRaises(SystemExit) as exc:
-                run_main(cosched)
-
-        self.assertEqual(exc.exception.code, 1)
-        clear_local.assert_called_once_with()
-        push_local.assert_called_once_with(["local-pass"])
-        clear_remote.assert_not_called()
-        push_remote.assert_not_called()
+        self.assertEqual(result.code, 1)
+        self.assertIn("ERROR pushing channel 1: load failed", result.err)
+        self.assertEqual(stations[None].loaded(), [])
+        self.assertTrue(stations["remote-a"].untouched)
 
     def test_negative_scheduling_params_rejected(self):
         cosched = load_cosched_module()
@@ -535,139 +375,78 @@ class CoschedMainRoutingTests(unittest.TestCase):
 
     def test_fetch_mode_exits_when_all_fetches_fail(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock()
+        stations = make_stations(
+            cosched, "remote-a", local={"fail_at": "fetch"}, **{"remote-a": {"fail_at": "fetch"}}
+        )
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "--fetch",
-                        "--remote-host",
-                        "remote-a",
-                    ],
-                )
-            )
-            stack.enter_context(
-                patch.object(cosched, "fetch_local_schedule", Mock(side_effect=RuntimeError("local fetch failed")))
-            )
-            stack.enter_context(
-                patch.object(cosched, "fetch_remote_schedule", Mock(side_effect=RuntimeError("remote fetch failed")))
-            )
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
+        result = run_with_stations(cosched, ["--fetch", "--remote-host", "remote-a"], stations, channels=[])
 
-            with self.assertRaises(SystemExit) as exc:
-                run_main(cosched)
-
-        self.assertEqual(exc.exception.code, 1)
-        schedule_n_channels.assert_not_called()
+        self.assertEqual(result.code, 1)
+        result.scheduler.assert_not_called()
 
     def test_file_mode_unmapped_channel_is_written_but_not_pushed(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["local-pass"],
-            ["remote-pass"],
-            ["unmapped-pass"],
-        ], []))
+        stations = make_stations(cosched, "remote-a")
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "input2.sched",
-                        "input3.sched",
-                        "--remote-host",
-                        "remote-a",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            write_schedule = stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            clear_local = stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            clear_remote = stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
-            )
+        result = run_with_stations(
+            cosched,
+            ["input1.sched", "input2.sched", "input3.sched", "--remote-host", "remote-a"],
+            stations,
+            channels=[["local-pass"], ["remote-pass"], ["unmapped-pass"]],
+        )
 
-            run_main(cosched)
-
-        self.assertEqual(schedule_n_channels.call_args[1]["n_channels"], 3)
-        self.assertEqual(write_schedule.call_count, 4)
-        clear_local.assert_called_once_with()
-        push_local.assert_called_once_with(["local-pass"])
-        clear_remote.assert_called_once_with("remote-a")
-        push_remote.assert_called_once_with(["remote-pass"], "remote-a", chain_map=REMOTE_CHAIN_MAP)
+        self.assertEqual(result.code, 0)
+        self.assertEqual(result.scheduler.call_args[1]["n_channels"], 3)
+        self.assertEqual(
+            sorted(result.written.values()), [[], ["local-pass"], ["remote-pass"], ["unmapped-pass"]]
+        )
+        self.assertEqual(stations[None].loaded(), ["local-pass"])
+        self.assertEqual(stations["remote-a"].loaded(), ["remote-pass"])
+        self.assertIn("No push target configured for channel 3", result.out)
 
     def test_sat_priority_override_applies_case_insensitively(self):
         cosched = load_cosched_module()
-        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 100, 1, sat="MeToP-3", pri=9)
-        schedule_n_channels = Mock(return_value=([[scheduled]], []))
+        stations = make_stations(cosched)
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "--sat-priority",
-                        "metop-3=2",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
+        run_with_stations(
+            cosched,
+            ["input1.sched", "--sat-priority", "metop-3=2"],
+            stations,
+            channels=[["MeToP-3", "aqua"]],
+        )
 
-            run_main(cosched)
+        self.assertEqual(stations[None].loaded("priority"), ["2", "1"])
 
-        self.assertEqual(scheduled.pri, 2)
-        push_local.assert_called_once_with([scheduled])
-
-    def test_fetch_local_schedule_runs_resched_before_listsched_by_default(self):
+    def test_local_fetch_runs_resched_before_listsched_by_default(self):
         cosched = load_cosched_module()
         run_mock = Mock(return_value=Mock(returncode=0, stdout=SCHEDULE_WITH_PASS, stderr=""))
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(cosched, "RUN_RESCHED_BEFORE_LISTSCHED", True))
             stack.enter_context(patch.object(cosched.os.path, "isfile", Mock(return_value=True)))
             stack.enter_context(patch.object(cosched.os, "access", Mock(return_value=True)))
             stack.enter_context(patch.object(cosched.subprocess, "run", run_mock))
 
-            cosched.fetch_local_schedule()
+            content = cosched.LocalStation(cosched.StationSettings()).fetch()
 
+        self.assertEqual(content, SCHEDULE_WITH_PASS)
         command = run_mock.call_args[0][0][2]
-        self.assertIn(cosched.RESCHED, command)
-        self.assertIn(cosched.LISTSCHED, command)
+        self.assertIn("{} && {}".format(cosched.RESCHED, cosched.LISTSCHED), command)
 
-    def test_fetch_local_schedule_fails_when_resched_missing(self):
+    def test_local_fetch_fails_when_resched_missing(self):
         cosched = load_cosched_module()
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(cosched, "RUN_RESCHED_BEFORE_LISTSCHED", True))
             stack.enter_context(patch.object(cosched.os.path, "isfile", Mock(return_value=False)))
-            stack.enter_context(patch.object(cosched.subprocess, "run", Mock()))
+            run_mock = stack.enter_context(patch.object(cosched.subprocess, "run", Mock()))
 
             with self.assertRaises(RuntimeError) as exc:
-                cosched.fetch_local_schedule()
+                cosched.LocalStation(cosched.StationSettings()).fetch()
 
         self.assertIn("resched not found", str(exc.exception))
+        run_mock.assert_not_called()
 
     def test_no_resched_switch_skips_resched_in_fetch(self):
+        # Uses the real local station, so this also covers main()'s default make_station.
         cosched = load_cosched_module()
         run_mock = Mock(return_value=Mock(returncode=0, stdout=SCHEDULE_WITH_PASS, stderr=""))
 
@@ -676,14 +455,12 @@ class CoschedMainRoutingTests(unittest.TestCase):
             stack.enter_context(patch.object(cosched.subprocess, "run", run_mock))
             stack.enter_context(patch.object(cosched, "write_raw_schedule", Mock(return_value="/tmp/local.sched")))
             stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
             stack.enter_context(patch.object(cosched, "schedule_n_channels", Mock(return_value=([[]], []))))
             stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
 
             run_main(cosched)
 
+        run_mock.assert_called_once()
         command = run_mock.call_args[0][0][2]
         self.assertIn(cosched.LISTSCHED, command)
         self.assertNotIn(cosched.RESCHED, command)
@@ -692,206 +469,97 @@ class CoschedMainRoutingTests(unittest.TestCase):
         # Regression: --out values were assigned by surviving channel number, so a
         # failed local fetch wrote the remote schedule to the local --out path.
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([["remote-a-pass"]], []))
+        stations = make_stations(cosched, "remote-a", local={"fail_at": "fetch"})
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "--fetch",
-                        "--remote-host",
-                        "remote-a",
-                        "--out",
-                        "local.out",
-                        "--out",
-                        "remote.out",
-                    ],
-                )
-            )
-            stack.enter_context(
-                patch.object(cosched, "fetch_local_schedule", Mock(side_effect=RuntimeError("local fetch failed")))
-            )
-            stack.enter_context(patch.object(cosched, "fetch_remote_schedule", Mock(return_value=SCHEDULE_WITH_PASS)))
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "write_raw_schedule",
-                    Mock(side_effect=lambda label, content: "/tmp/{}.sched".format(label)),
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            write_schedule = stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
+        result = run_with_stations(
+            cosched,
+            ["--fetch", "--remote-host", "remote-a", "--out", "local.out", "--out", "remote.out"],
+            stations,
+            channels=[["remote-a-pass"]],
+        )
 
-            run_main(cosched)
-
-        channel_writes = [c for c in write_schedule.call_args_list if c[0][0] != "/tmp/cosched_not_scheduled"]
-        self.assertEqual(channel_writes, [call("remote.out", ["remote-a-pass"])])
+        self.assertEqual(
+            result.written, {"remote.out": ["remote-a-pass"], "/tmp/cosched_not_scheduled": []}
+        )
 
     def test_fetch_mode_default_out_paths_follow_source_slot(self):
         cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([["local-pass"], ["remote-b-pass"]], []))
+        stations = make_stations(cosched, "remote-a", "remote-b", **{"remote-a": {"fail_at": "fetch"}})
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "--fetch",
-                        "--remote-host",
-                        "remote-a",
-                        "--remote-host",
-                        "remote-b",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "fetch_local_schedule", Mock(return_value=SCHEDULE_WITH_PASS)))
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "fetch_remote_schedule",
-                    Mock(side_effect=[RuntimeError("remote-a fetch failed"), SCHEDULE_WITH_PASS]),
-                )
-            )
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "write_raw_schedule",
-                    Mock(side_effect=lambda label, content: "/tmp/{}.sched".format(label)),
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            write_schedule = stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", chain_map_mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
+        result = run_with_stations(
+            cosched,
+            ["--fetch", "--remote-host", "remote-a", "--remote-host", "remote-b"],
+            stations,
+            channels=[["local-pass"], ["remote-b-pass"]],
+        )
 
-            run_main(cosched)
-
-        channel_writes = [
-            (Path(c[0][0]).name, c[0][1])
-            for c in write_schedule.call_args_list
-            if c[0][0] != "/tmp/cosched_not_scheduled"
-        ]
         self.assertEqual(
-            channel_writes,
-            [("cosched_out_1", ["local-pass"]), ("cosched_out_3", ["remote-b-pass"])],
+            {Path(path).name: sats for path, sats in result.written.items()},
+            {"cosched_out_1": ["local-pass"], "cosched_out_3": ["remote-b-pass"], "cosched_not_scheduled": []},
         )
 
     def test_remote_push_uses_each_remote_hosts_chain_map(self):
         # Regression: remote mansched submissions used the local station's
         # telemetry -> chain map, loading passes on the wrong remote chain.
         cosched = load_cosched_module()
-        chain_maps = {"remote-a": {"ahrpt": 4}, "remote-b": {"ahrpt": 6}}
-        fetch_chain_map = Mock(side_effect=lambda host: chain_maps[host])
-        schedule_n_channels = Mock(return_value=([
-            ["local-pass"],
-            ["remote-a-pass"],
-            ["remote-b-pass"],
-        ], []))
-
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "input2.sched",
-                        "input3.sched",
-                        "--remote-host",
-                        "remote-a",
-                        "--remote-host",
-                        "remote-b",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", fetch_chain_map))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
-            )
-
-            run_main(cosched)
-
-        self.assertEqual(fetch_chain_map.call_args_list, [call("remote-a"), call("remote-b")])
-        self.assertEqual(
-            push_remote.call_args_list,
-            [
-                call(["remote-a-pass"], "remote-a", chain_map={"ahrpt": 4}),
-                call(["remote-b-pass"], "remote-b", chain_map={"ahrpt": 6}),
-            ],
+        stations = make_stations(
+            cosched,
+            "remote-a",
+            "remote-b",
+            **{"remote-a": {"chain_map": {"ahrpt": 4}}, "remote-b": {"chain_map": {"ahrpt": 6}}}
         )
 
-    def test_unreachable_remote_aborts_before_any_station_is_cleared(self):
-        cosched = load_cosched_module()
-        schedule_n_channels = Mock(return_value=([
-            ["local-pass"],
-            ["remote-pass"],
-        ], []))
+        run_with_stations(
+            cosched,
+            ["input1.sched", "input2.sched", "input3.sched", "--remote-host", "remote-a", "--remote-host", "remote-b"],
+            stations,
+            channels=[["local-pass"], ["remote-a-pass"], ["remote-b-pass"]],
+        )
 
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "input2.sched",
-                        "--remote-host",
-                        "remote-a",
-                    ],
+        self.assertEqual(stations["remote-a"].loaded("chain"), ["4"])
+        self.assertEqual(stations["remote-b"].loaded("chain"), ["6"])
+
+    def test_failed_check_aborts_before_any_station_is_cleared(self):
+        # Regression: only remote stations were checked, so a local station without
+        # mansched was cleared before the run failed.
+        for failing in [None, "remote-a", "remote-b"]:
+            with self.subTest(failing=failing):
+                cosched = load_cosched_module()
+                stations = make_stations(
+                    cosched, "remote-a", "remote-b", **{failing or "local": {"fail_at": "check"}}
                 )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(
-                patch.object(
+
+                result = run_with_stations(
                     cosched,
-                    "fetch_remote_telemetry_chain_map",
-                    Mock(side_effect=RuntimeError("ssh to remote-a failed (exit 255): ")),
+                    ["a.sched", "b.sched", "c.sched", "--remote-host", "remote-a", "--remote-host", "remote-b"],
+                    stations,
+                    channels=[["local-pass"], ["remote-a-pass"], ["remote-b-pass"]],
                 )
-            )
-            clear_local = stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            push_local = stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            clear_remote = stack.enter_context(patch.object(cosched, "clear_remote_tschedule", Mock()))
-            push_remote = stack.enter_context(
-                patch.object(cosched, "push_schedule_to_remote_mansched", Mock())
-            )
 
-            with self.assertRaises(SystemExit) as exc:
-                run_main(cosched)
+                self.assertEqual(result.code, 1)
+                self.assertIn(
+                    "ERROR checking {}: check failed; no schedules were changed".format(stations[failing].name),
+                    result.err,
+                )
+                self.assertTrue(all(station.untouched for station in stations.values()))
 
-        self.assertEqual(exc.exception.code, 1)
-        clear_local.assert_not_called()
-        push_local.assert_not_called()
-        clear_remote.assert_not_called()
-        push_remote.assert_not_called()
+    def test_repeated_remote_host_is_rejected(self):
+        # Regression: both channels were loaded onto the same station, the second one
+        # clearing the first one's passes, and the run exited 0.
+        cosched = load_cosched_module()
+        for mode in [["--fetch"], ["a.sched", "b.sched", "c.sched"]]:
+            with self.subTest(mode=mode):
+                stations = make_stations(cosched, "remote-a")
+                result = run_with_stations(
+                    cosched,
+                    mode + ["--remote-host", "remote-a", "--remote-host", "remote-a"],
+                    stations,
+                    channels=[["local-pass"], ["pass-1"], ["pass-2"]],
+                )
+                self.assertEqual(result.code, 2)
+                self.assertIn("--remote-host remote-a is given more than once", result.err)
+                result.scheduler.assert_not_called()
+                self.assertTrue(stations["remote-a"].untouched)
 
 
 class CoschedDelayRoundingTests(unittest.TestCase):
@@ -1243,45 +911,102 @@ class CoschedPlacementInvariantTests(unittest.TestCase):
 
 
 class CoschedPushAndIoTests(unittest.TestCase):
-    """Validate command assembly/order and output-path sanitation helpers."""
+    """Validate what each kind of station runs, and output-path sanitation helpers."""
 
-    def test_push_schedule_to_mansched_orders_by_time_and_skips_zero_duration(self):
+    def prepare_remote(self, cosched, passes, returncode=0, stdout="", stderr="", settings=None):
+        """Prepare a load on RemoteStation "remote-a" with ssh faked.
+
+        Returns the load, the subprocess.run mock and what was printed to stderr.
+        """
+        run_mock = Mock(return_value=Mock(returncode=returncode, stdout=stdout, stderr=stderr))
+        station = cosched.RemoteStation("remote-a", settings or cosched.StationSettings())
+        err = io.StringIO()
+        with patch.object(cosched.subprocess, "run", run_mock), redirect_stderr(err):
+            return station.prepare(passes), run_mock, err.getvalue()
+
+    def prepare_local(self, cosched, passes, config=None, missing=()):
+        """Prepare a load on LocalStation with a temporary system.config, or none.
+
+        missing lists binaries to report as absent. Returns the load and what was printed
+        to stderr.
+        """
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "system.config"
+            if config is not None:
+                path.write_text(config, encoding="utf-8")
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(cosched, "SYSTEM_CONFIG", str(path)))
+                stack.enter_context(patch.object(cosched, "_is_executable", lambda binary: binary not in missing))
+                run_mock = stack.enter_context(patch.object(cosched.subprocess, "run", Mock()))
+                stack.enter_context(redirect_stderr(err))
+                load = cosched.LocalStation(cosched.StationSettings()).prepare(passes)
+        run_mock.assert_not_called()
+        return load, err.getvalue()
+
+    def test_local_load_clears_then_runs_mansched_once_per_pass(self):
         cosched = load_cosched_module()
-        late = make_pass(cosched, datetime(2099, 1, 1, 12, 20, 0), 120, 1, sat="late")
-        zero = make_pass(cosched, datetime(2099, 1, 1, 12, 10, 0), 0, 2, sat="zero")
-        early = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 3, sat="early")
+        passes = [
+            make_pass(cosched, datetime(2099, 1, 1, 12, 20, 0), 120, 1, sat="late"),
+            make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 2, sat="early"),
+        ]
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
+        load, _ = self.prepare_local(cosched, passes)
 
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(cosched.os.path, "isfile", Mock(return_value=True)))
-            stack.enter_context(patch.object(cosched.os, "access", Mock(return_value=True)))
-            stack.enter_context(patch.object(cosched.subprocess, "run", run_mock))
+        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+            load.run()
 
-            cosched.push_schedule_to_mansched([late, zero, early])
+        self.assertEqual([c[0][0] for c in run_mock.call_args_list], [[cosched.CLEARSCHED]] + load.commands)
+        self.assertIn("satellite=early", load.commands[0])
+        self.assertIn("satellite=late", load.commands[1])
 
-        self.assertEqual(run_mock.call_count, 2)
-        first_args = run_mock.call_args_list[0][0][0]
-        second_args = run_mock.call_args_list[1][0][0]
-        self.assertIn("satellite=early", first_args)
-        self.assertIn("satellite=late", second_args)
+    def test_local_station_without_clearsched_or_mansched_is_never_cleared(self):
+        # Regression: mansched was looked for only after clearsched had run, so a
+        # station without it was left with an empty schedule.
+        for binary in [CLEARSCHED_PATH, MANSCHED_PATH]:
+            with self.subTest(binary=binary):
+                cosched = load_cosched_module()
+                scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
+                load, _ = self.prepare_local(cosched, [scheduled], missing=[binary])
+                run_mock = Mock()
 
-    def test_push_schedule_to_remote_mansched_requires_host(self):
+                self.assertIn("not found or not executable: " + binary, load.problem)
+                with patch.object(cosched.subprocess, "run", run_mock):
+                    with self.assertRaises(RuntimeError):
+                        load.run()
+                run_mock.assert_not_called()
+
+    def test_local_station_without_a_usable_config_warns(self):
+        # Regression: the built-in chain numbers were used without any warning.
+        for config in [None, "[system]\nname = gs1\n", "not an ini file\n"]:
+            with self.subTest(config=config):
+                cosched = load_cosched_module()
+                scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, telem="ahrpt")
+
+                load, err = self.prepare_local(cosched, [scheduled], config=config)
+
+                self.assertIsNone(load.problem)
+                self.assertIn("chain=5", load.commands[0])
+                self.assertIn("on local station", err)
+                self.assertIn("using built-in defaults", err)
+
+    def test_load_with_a_problem_refuses_to_run(self):
         cosched = load_cosched_module()
+        clear_and_load = Mock()
 
         with self.assertRaises(RuntimeError) as exc:
-            cosched.push_schedule_to_remote_mansched([], "")
+            cosched.Load([["mansched"]], clear_and_load, problem="station is unreachable").run()
 
-        self.assertIn("Remote host not provided", str(exc.exception))
+        self.assertIn("station is unreachable", str(exc.exception))
+        clear_and_load.assert_not_called()
 
-    def test_push_schedule_to_remote_mansched_skips_subprocess_for_empty_batch(self):
+    def test_load_with_no_commands_leaves_the_station_untouched(self):
         cosched = load_cosched_module()
-        zero = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 0, 1, sat="zero")
+        clear_and_load = Mock()
 
-        with ExitStack() as stack:
-            run_mock = stack.enter_context(patch.object(cosched.subprocess, "run", Mock()))
-            cosched.push_schedule_to_remote_mansched([zero], "remote-a")
+        cosched.Load([], clear_and_load).run()
 
-        run_mock.assert_not_called()
+        clear_and_load.assert_not_called()
 
     def test_write_raw_schedule_sanitizes_label_and_rejects_empty(self):
         cosched = load_cosched_module()
@@ -1296,51 +1021,96 @@ class CoschedPushAndIoTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cosched.write_raw_schedule("", "payload")
 
-    def test_fetch_remote_telemetry_chain_map_parses_remote_config(self):
+    def test_remote_station_uses_its_own_chain_numbers(self):
+        # Regression: remote mansched submissions used the local station's
+        # telemetry -> chain map, loading passes on the wrong remote chain.
         cosched = load_cosched_module()
         config = "[system]\nname = gs2\n\n[1]\ntelemetry.name = NPPDB\n\n[2]\ntelemetry.name = ahrpt\n"
-        run_mock = Mock(return_value=Mock(returncode=0, stdout=config, stderr=""))
+        passes = [
+            make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, telem="ahrpt"),
+            make_pass(cosched, datetime(2099, 1, 1, 13, 0, 0), 120, 2, telem="nppdb"),
+        ]
 
-        with patch.object(cosched.subprocess, "run", run_mock):
-            chain_map = cosched.fetch_remote_telemetry_chain_map("remote-a")
+        load, run_mock, _ = self.prepare_remote(cosched, passes, stdout=config)
 
-        self.assertEqual(chain_map, {"nppdb": 1, "ahrpt": 2})
+        self.assertIsNone(load.problem)
+        self.assertIn("chain=2", load.commands[0])
+        self.assertIn("chain=1", load.commands[1])
+        run_mock.assert_called_once()
         ssh_args = run_mock.call_args[0][0]
         self.assertEqual(ssh_args[0], "ssh")
         self.assertIn("remote-a", ssh_args)
         self.assertIn(cosched.SYSTEM_CONFIG, ssh_args[-1])
 
-    def test_fetch_remote_telemetry_chain_map_falls_back_when_remote_config_missing(self):
+    def test_remote_station_without_a_config_uses_built_in_chain_numbers(self):
         cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, telem="ahrpt")
+
+        load, _, err = self.prepare_remote(cosched, [scheduled], stdout="")
+
+        self.assertIsNone(load.problem)
+        self.assertIn("chain=5", load.commands[0])
+        self.assertIn("using built-in defaults", err)
+
+    def test_remote_station_that_cannot_be_reached_has_a_problem(self):
+        cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
+
+        load, _, _ = self.prepare_remote(cosched, [scheduled], returncode=255, stderr="Permission denied")
+
+        self.assertIn("failed (exit 255): Permission denied", load.problem)
+        self.assertEqual(len(load.commands), 1)
+
+    def test_remote_load_clears_and_loads_in_one_ssh_session(self):
+        # Regression: clearsched and mansched used two SSH sessions, so when the second
+        # could not connect the station was left with an empty schedule.
+        cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="metop-3")
+        load, _, _ = self.prepare_remote(cosched, [scheduled], stdout="[7]\ntelemetry.name = ahrpt\n")
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
-        err = io.StringIO()
 
-        with patch.object(cosched.subprocess, "run", run_mock), redirect_stderr(err):
-            chain_map = cosched.fetch_remote_telemetry_chain_map("remote-a")
+        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+            load.run()
 
-        self.assertEqual(chain_map, cosched._FALLBACK_CHAIN_MAP)
-        self.assertIn("using built-in defaults", err.getvalue())
-
-    def test_fetch_remote_telemetry_chain_map_raises_on_ssh_failure(self):
-        cosched = load_cosched_module()
-        run_mock = Mock(return_value=Mock(returncode=255, stdout="", stderr="Permission denied"))
-
-        with patch.object(cosched.subprocess, "run", run_mock):
-            with self.assertRaises(RuntimeError) as exc:
-                cosched.fetch_remote_telemetry_chain_map("remote-a")
-
-        self.assertIn("failed (exit 255)", str(exc.exception))
-
-    def test_push_schedule_to_remote_mansched_uses_given_chain_map(self):
-        cosched = load_cosched_module()
-        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="metop-3", telem="ahrpt")
-        run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
-
-        with patch.object(cosched.subprocess, "run", run_mock):
-            cosched.push_schedule_to_remote_mansched([scheduled], "remote-a", chain_map={"ahrpt": 7})
-
+        self.assertIn("chain=7", load.commands[0])
+        run_mock.assert_called_once()
         remote_cmd = run_mock.call_args[0][0][-1]
-        self.assertIn("chain=7", remote_cmd)
+        self.assertLess(remote_cmd.index(cosched.CLEARSCHED), remote_cmd.index(cosched.shell_line(load.commands[0])))
+
+    def test_lost_connection_during_a_remote_load_reports_an_unknown_state(self):
+        for returncode, stderr, unknown in [(255, "", True), (255, "Broken pipe", True), (3, "clearsched failed", False)]:
+            with self.subTest(returncode=returncode, stderr=stderr):
+                cosched = load_cosched_module()
+                scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
+                load, _, _ = self.prepare_remote(cosched, [scheduled])
+                run_mock = Mock(return_value=Mock(returncode=returncode, stdout="", stderr=stderr))
+
+                with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+                    with self.assertRaises(RuntimeError) as exc:
+                        load.run()
+
+                self.assertEqual("schedule is unknown" in str(exc.exception), unknown)
+                self.assertIn(stderr, str(exc.exception))
+
+    def test_local_station_uses_its_own_chain_numbers(self):
+        cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, telem="AHRPT")
+
+        load, err = self.prepare_local(cosched, [scheduled], config="[9]\ntelemetry.name = ahrpt\n")
+
+        self.assertIn("chain=9", load.commands[0])
+        self.assertEqual(err, "")
+
+    def test_mansched_commands_are_ordered_and_skip_zero_length_passes(self):
+        cosched = load_cosched_module()
+        late = make_pass(cosched, datetime(2099, 1, 1, 12, 20, 0), 120, 1, sat="late")
+        zero = make_pass(cosched, datetime(2099, 1, 1, 12, 10, 0), 0, 2, sat="zero")
+        early = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 3, sat="early")
+        commands = cosched.mansched_commands([late, zero, early], {"ahrpt": 7})
+        self.assertEqual(len(commands), 2)
+        self.assertIn("satellite=early", commands[0])
+        self.assertIn("chain=7", commands[0])
+        self.assertIn("satellite=late", commands[1])
 
     def test_unknown_telemetry_warns_and_uses_default_chain(self):
         cosched = load_cosched_module()
@@ -1348,12 +1118,12 @@ class CoschedPushAndIoTests(unittest.TestCase):
         err = io.StringIO()
 
         with redirect_stderr(err):
-            args = cosched.build_mansched_args(scheduled, chain_map={"ahrpt": 7})
+            commands = cosched.mansched_commands([scheduled], {"ahrpt": 7})
 
-        self.assertIn("chain={}".format(cosched.DEFAULT_CHAIN), args)
+        self.assertIn("chain={}".format(cosched.DEFAULT_CHAIN), commands[0])
         self.assertIn("no chain mapping for telemetry 'mystery'", err.getvalue())
 
-    def test_remote_mansched_batch_timeout_scales_with_pass_count(self):
+    def test_remote_load_timeout_scales_with_pass_count(self):
         # Regression: the whole remote batch shared one --timeout-secs budget, so a
         # long schedule could time out after clearsched had already emptied the host.
         cosched = load_cosched_module()
@@ -1361,45 +1131,44 @@ class CoschedPushAndIoTests(unittest.TestCase):
             make_pass(cosched, datetime(2099, 1, 1, 12, 10 * i, 0), 120, i + 1, sat="sat-{}".format(i))
             for i in range(3)
         ]
+        settings = cosched.StationSettings(timeout_secs=100, remote_batch_secs_per_pass=7)
+        load, _, _ = self.prepare_remote(cosched, passes, settings=settings)
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
 
-        with patch.object(cosched.subprocess, "run", run_mock):
-            cosched.push_schedule_to_remote_mansched(passes, "remote-a")
+        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+            load.run()
 
-        self.assertEqual(
-            run_mock.call_args[1]["timeout"],
-            cosched.TIMEOUT_SECS + 3 * cosched.REMOTE_BATCH_SECS_PER_PASS,
-        )
+        self.assertEqual(run_mock.call_args[1]["timeout"], 2 * 100 + 3 * 7)
 
-    def test_remote_mansched_batch_timeout_error_reports_scaled_timeout(self):
+    def test_remote_load_timeout_reports_scaled_timeout_and_unknown_state(self):
         cosched = load_cosched_module()
         scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="metop-3")
-        expected_timeout = cosched.TIMEOUT_SECS + cosched.REMOTE_BATCH_SECS_PER_PASS
-        run_mock = Mock(side_effect=subprocess.TimeoutExpired(cmd="ssh", timeout=expected_timeout))
+        load, _, _ = self.prepare_remote(cosched, [scheduled])
+        run_mock = Mock(side_effect=subprocess.TimeoutExpired(cmd="ssh", timeout=250))
 
-        with patch.object(cosched.subprocess, "run", run_mock):
+        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError) as exc:
-                cosched.push_schedule_to_remote_mansched([scheduled], "remote-a")
+                load.run()
 
-        self.assertIn("timed out after {}s on remote-a".format(expected_timeout), str(exc.exception))
+        self.assertIn("timed out after 250s on remote-a", str(exc.exception))
+        self.assertIn("schedule is unknown", str(exc.exception))
 
-    def test_remote_batch_secs_per_pass_option_sets_allowance(self):
+    def test_station_options_reach_the_stations(self):
         cosched = load_cosched_module()
-
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(sys, "argv", ["cosched.py", "input1.sched", "--remote-batch-secs-per-pass", "30"])
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", Mock(return_value=([[]], []))))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-
-            run_main(cosched)
-
-        self.assertEqual(cosched.remote_batch_timeout(2), cosched.TIMEOUT_SECS + 60)
+        options = [
+            ("--timeout-secs", "timeout_secs", 120),
+            ("--remote-batch-secs-per-pass", "remote_batch_secs_per_pass", 10),
+            ("--ssh-connect-timeout", "ssh_connect_timeout", 30),
+            ("--ssh-keepalive-interval", "ssh_keepalive_interval", 30),
+            ("--ssh-keepalive-count-max", "ssh_keepalive_count_max", 3),
+        ]
+        for option, field, default in options:
+            for argv, expected in [([], default), ([option, "77"], 77)]:
+                with self.subTest(option=option, expected=expected):
+                    result = run_with_stations(
+                        cosched, ["input1.sched"] + argv, make_stations(cosched), channels=[[]]
+                    )
+                    self.assertEqual(getattr(result.settings, field), expected)
 
 
 class CoschedDedupeTests(unittest.TestCase):
@@ -1441,38 +1210,45 @@ class CoschedDedupeTests(unittest.TestCase):
 
 
 @unittest.skipIf(BASH is None, "bash is not available")
-class CoschedRemoteBatchScriptTests(unittest.TestCase):
-    """Run the generated remote mansched script in a local bash.
+class CoschedRemoteLoadScriptTests(unittest.TestCase):
+    """Run the generated remote load script in a local bash.
 
-    The TeraScan profile and mansched paths are swapped for temp stubs, so these
-    tests never touch a real TeraScan installation.
+    The TeraScan profile, clearsched and mansched paths are swapped for temp stubs, so
+    these tests never touch a real TeraScan installation.
     """
 
-    def run_batch(self, profile_body, mansched_exit):
-        """Run a two-pass batch script; return (process, list of stub mansched calls)."""
+    def run_load(self, profile_body, clearsched_exit=0, mansched_exit=0):
+        """Run a two-pass load script; return (process, list of stub calls in order)."""
         cosched = load_cosched_module()
         passes = [
             make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="first"),
             make_pass(cosched, datetime(2099, 1, 1, 12, 30, 0), 120, 2, sat="second"),
         ]
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
-        with patch.object(cosched.subprocess, "run", run_mock):
-            cosched.push_schedule_to_remote_mansched(passes, "remote-a")
+        station = cosched.RemoteStation("remote-a", cosched.StationSettings())
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(cosched.subprocess, "run", run_mock))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            station.prepare(passes).run()
         script = shlex.split(run_mock.call_args[0][0][-1])[-1]  # bash -lc <script>
 
         with tempfile.TemporaryDirectory() as tmpdir:
             profile = Path(tmpdir) / "tscan.bash_profile"
-            calls = Path(tmpdir) / "mansched_calls"
-            mansched = Path(tmpdir) / "mansched"
+            calls = Path(tmpdir) / "calls"
             profile.write_text(profile_body)
-            mansched.write_text(
-                '#!/bin/sh\necho "$@" >> {}\nexit {}\n'.format(shlex.quote(calls.as_posix()), mansched_exit)
-            )
-            mansched.chmod(0o755)
             self.assertIn("source " + PROFILE_PATH, script)
-            self.assertIn(MANSCHED_PATH, script)
             script = script.replace("source " + PROFILE_PATH, "source " + shlex.quote(profile.as_posix()))
-            script = script.replace(MANSCHED_PATH, shlex.quote(mansched.as_posix()))
+            for path, exit_status in [(CLEARSCHED_PATH, clearsched_exit), (MANSCHED_PATH, mansched_exit)]:
+                stub = Path(tmpdir) / Path(path).name
+                stub.write_text(
+                    '#!/bin/sh\necho "{} $*" >> {}\nexit {}\n'.format(
+                        stub.name, shlex.quote(calls.as_posix()), exit_status
+                    )
+                )
+                stub.chmod(0o755)
+                self.assertIn(path, script)
+                script = script.replace(path, shlex.quote(stub.as_posix()))
             proc = subprocess.run(
                 [BASH, "-c", script],
                 stdout=subprocess.PIPE,
@@ -1483,29 +1259,80 @@ class CoschedRemoteBatchScriptTests(unittest.TestCase):
             call_lines = calls.read_text().splitlines() if calls.exists() else []
         return proc, call_lines
 
-    def test_batch_stops_before_mansched_when_profile_source_fails(self):
+    def test_load_stops_before_clearsched_when_profile_source_fails(self):
         # Regression: "source ... && set -e" skipped set -e when sourcing failed,
         # then ran every mansched line anyway.
-        proc, calls = self.run_batch("return 1\n", mansched_exit=0)
+        proc, calls = self.run_load("return 1\n")
 
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(calls, [])
         self.assertIn("failed to source", proc.stderr)
 
-    def test_batch_stops_at_first_failing_mansched(self):
-        proc, calls = self.run_batch("# profile stub\n", mansched_exit=3)
+    def test_load_stops_before_mansched_when_clearsched_fails(self):
+        proc, calls = self.run_load("# profile stub\n", clearsched_exit=4)
+
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual([line.split()[0] for line in calls], ["clearsched"])
+        self.assertIn("clearsched failed", proc.stderr)
+
+    def test_load_stops_at_first_failing_mansched(self):
+        proc, calls = self.run_load("# profile stub\n", mansched_exit=3)
 
         self.assertEqual(proc.returncode, 3)
-        self.assertEqual(len(calls), 1)
-        self.assertIn("satellite=first", calls[0])
+        self.assertEqual([line.split()[0] for line in calls], ["clearsched", "mansched"])
+        self.assertIn("satellite=first", calls[1])
 
-    def test_failing_command_inside_profile_does_not_abort_batch(self):
+    def test_failing_command_inside_profile_does_not_abort_load(self):
         # set -e is enabled only after the profile is sourced, so a failing command
-        # inside an otherwise successful profile must not stop the batch.
-        proc, calls = self.run_batch("false\nexport TSCAN_STUB=1\n", mansched_exit=0)
+        # inside an otherwise successful profile must not stop the load.
+        proc, calls = self.run_load("false\nexport TSCAN_STUB=1\n")
 
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual([line.split()[0] for line in calls], ["clearsched", "mansched", "mansched"])
+
+
+@unittest.skipIf(BASH is None, "bash is not available")
+class CoschedRemoteCheckScriptTests(unittest.TestCase):
+    """Run the generated remote station check in a local bash, with stub paths."""
+
+    def run_check(self, config, binaries):
+        """Run the check script where only the given binaries exist; return the process."""
+        cosched = load_cosched_module()
+        run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
+        with patch.object(cosched.subprocess, "run", run_mock), redirect_stderr(io.StringIO()):
+            cosched.RemoteStation("remote-a", cosched.StationSettings()).prepare([])
+        script = shlex.split(run_mock.call_args[0][0][-1])[-1]  # bash -c <script>
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for path in [CLEARSCHED_PATH, MANSCHED_PATH, cosched.SYSTEM_CONFIG]:
+                stub = Path(tmpdir) / Path(path).name
+                if path in binaries:
+                    stub.write_text("#!/bin/sh\n")
+                    stub.chmod(0o755)
+                elif path == cosched.SYSTEM_CONFIG and config is not None:
+                    stub.write_text(config)
+                self.assertIn(path, script)
+                script = script.replace(path, shlex.quote(stub.as_posix()))
+            return subprocess.run(
+                [BASH, "-c", script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=60,
+            )
+
+    def test_check_prints_the_config_when_both_binaries_exist(self):
+        for config, output in [("[7]\ntelemetry.name = ahrpt\n",) * 2, (None, "")]:
+            with self.subTest(config=config):
+                proc = self.run_check(config, [CLEARSCHED_PATH, MANSCHED_PATH])
+                self.assertEqual((proc.returncode, proc.stdout), (0, output))
+
+    def test_check_fails_when_a_binary_is_missing(self):
+        for present, missing in [(CLEARSCHED_PATH, "mansched"), (MANSCHED_PATH, "clearsched")]:
+            with self.subTest(missing=missing):
+                proc = self.run_check("[7]\ntelemetry.name = ahrpt\n", [present])
+                self.assertEqual(proc.returncode, 127)
+                self.assertRegex(proc.stderr, "not found or not executable: .*/{}".format(missing))
 
 
 class CoschedCliGuardTests(unittest.TestCase):
@@ -1587,165 +1414,73 @@ class CoschedCliGuardTests(unittest.TestCase):
         for argv, expected in [([], 180), (["--min-duration", "240"], 240)]:
             with self.subTest(argv=argv):
                 cosched = load_cosched_module()
-                schedule_n_channels = Mock(return_value=([[]], []))
-                with ExitStack() as stack:
-                    stack.enter_context(patch.object(sys, "argv", ["cosched.py", "input1.sched"] + argv))
-                    stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-                    stack.enter_context(patch.object(cosched, "schedule_n_channels", schedule_n_channels))
-                    stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-                    stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-                    stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-                    run_main(cosched)
-                self.assertEqual(schedule_n_channels.call_args[1]["min_duration_seconds"], expected)
+                result = run_with_stations(
+                    cosched, ["input1.sched"] + argv, make_stations(cosched), channels=[[]]
+                )
+                self.assertEqual(result.scheduler.call_args[1]["min_duration_seconds"], expected)
 
     def test_extra_out_values_warn(self):
         cosched = load_cosched_module()
-        err = io.StringIO()
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(sys, "argv", ["cosched.py", "input1.sched", "--out", "a.out", "--out", "b.out"])
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", Mock(return_value=([[]], []))))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            stack.enter_context(redirect_stdout(io.StringIO()))
-            stack.enter_context(redirect_stderr(err))
-            cosched.main()
-        self.assertIn("no matching channel and will be ignored", err.getvalue())
+        result = run_with_stations(
+            cosched,
+            ["input1.sched", "--out", "a.out", "--out", "b.out"],
+            make_stations(cosched),
+            channels=[[]],
+        )
+        self.assertIn("no matching channel and will be ignored", result.err)
 
     def test_empty_channel_is_never_pushed(self):
         # Regression: a channel with no passes still ran clearsched, emptying
         # the station and loading nothing back.
         cosched = load_cosched_module()
-        clear_local = Mock()
-        push_local = Mock()
-        out = io.StringIO()
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(sys, "argv", ["cosched.py", "input1.sched"]))
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "schedule_n_channels", Mock(return_value=([[]], []))))
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", clear_local))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", push_local))
-            stack.enter_context(redirect_stdout(out))
-            cosched.main()
-        clear_local.assert_not_called()
-        push_local.assert_not_called()
-        self.assertIn("has no passes; not pushing", out.getvalue())
+        stations = make_stations(cosched)
+        result = run_with_stations(cosched, ["input1.sched"], stations, channels=[[]])
+        self.assertTrue(stations[None].untouched)
+        self.assertIn("has no passes; not pushing", result.out)
 
     def test_dry_run_prints_plan_without_touching_stations(self):
         cosched = load_cosched_module()
-        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="metop-3")
-        clear_local = Mock()
-        push_local = Mock()
-        out = io.StringIO()
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(sys, "argv", ["cosched.py", "input1.sched", "--dry-run"]))
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(
-                patch.object(cosched, "schedule_n_channels", Mock(return_value=([[scheduled]], [])))
-            )
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", clear_local))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", push_local))
-            stack.enter_context(redirect_stdout(out))
-            cosched.main()
-        clear_local.assert_not_called()
-        push_local.assert_not_called()
-        plan = out.getvalue()
-        self.assertIn("DRY RUN channel 1", plan)
-        self.assertIn("satellite=metop-3", plan)
+        stations = make_stations(cosched)
+        result = run_with_stations(
+            cosched, ["input1.sched", "--dry-run"], stations, channels=[["metop-3", "aqua"]]
+        )
+        self.assertTrue(stations[None].untouched)
+        self.assertIn("DRY RUN channel 1: would clear local station and load:", result.out)
 
-    def test_chain_map_only_fetched_for_nonempty_remote_channels(self):
+        # The plan is exactly what a real run then loads.
+        run_with_stations(cosched, ["input1.sched"], stations, channels=[["metop-3", "aqua"]])
+        plan = [line[2:] for line in result.out.splitlines() if line.startswith("  ")]
+        self.assertEqual(plan, [cosched.shell_line(command) for command in stations[None].schedule])
+
+    def test_only_stations_with_passes_to_load_are_checked(self):
         # Regression: every remote host's system.config was read (and an
         # unreachable host aborted the run) even when its channel had no passes.
         cosched = load_cosched_module()
-        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
-        fetch_chain_map = chain_map_mock()
-        clear_remote = Mock()
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "input2.sched",
-                        "input3.sched",
-                        "--remote-host",
-                        "remote-a",
-                        "--remote-host",
-                        "remote-b",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(
-                patch.object(cosched, "schedule_n_channels", Mock(return_value=([[], [scheduled], []], [])))
-            )
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(patch.object(cosched, "fetch_remote_telemetry_chain_map", fetch_chain_map))
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_remote_tschedule", clear_remote))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", Mock()))
-            stack.enter_context(redirect_stdout(io.StringIO()))
-            cosched.main()
-        self.assertEqual(fetch_chain_map.call_args_list, [call("remote-a")])
-        clear_remote.assert_called_once_with("remote-a")
+        stations = make_stations(cosched, "remote-a", "remote-b", **{"remote-b": {"fail_at": "check"}})
+        result = run_with_stations(
+            cosched,
+            ["input1.sched", "input2.sched", "input3.sched", "--remote-host", "remote-a", "--remote-host", "remote-b"],
+            stations,
+            channels=[[], ["remote-a-pass"], []],
+        )
+        self.assertEqual(result.code, 0)
+        self.assertEqual([station.times_prepared for station in stations.values()], [0, 1, 0])
+        self.assertEqual(stations["remote-a"].loaded(), ["remote-a-pass"])
 
     def test_dry_run_survives_unreachable_remote_chain_map(self):
         cosched = load_cosched_module()
-        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
-        push_remote = Mock()
-        clear_remote = Mock()
-        out = io.StringIO()
-        err = io.StringIO()
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "cosched.py",
-                        "input1.sched",
-                        "input2.sched",
-                        "--remote-host",
-                        "remote-a",
-                        "--dry-run",
-                    ],
-                )
-            )
-            stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
-            stack.enter_context(patch.object(cosched, "dedupe_passes", Mock(return_value=[])))
-            stack.enter_context(
-                patch.object(cosched, "schedule_n_channels", Mock(return_value=([[scheduled], [scheduled]], [])))
-            )
-            stack.enter_context(patch.object(cosched, "write_schedule", Mock()))
-            stack.enter_context(
-                patch.object(
-                    cosched,
-                    "fetch_remote_telemetry_chain_map",
-                    Mock(side_effect=RuntimeError("ssh to remote-a failed (exit 255)")),
-                )
-            )
-            stack.enter_context(patch.object(cosched, "clear_tschedule", Mock()))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_mansched", Mock()))
-            stack.enter_context(patch.object(cosched, "clear_remote_tschedule", clear_remote))
-            stack.enter_context(patch.object(cosched, "push_schedule_to_remote_mansched", push_remote))
-            stack.enter_context(redirect_stdout(out))
-            stack.enter_context(redirect_stderr(err))
-            cosched.main()
-        self.assertIn("dry run", err.getvalue())
-        clear_remote.assert_not_called()
-        push_remote.assert_not_called()
+        stations = make_stations(cosched, "remote-a", **{"remote-a": {"fail_at": "check"}})
+        result = run_with_stations(
+            cosched,
+            ["input1.sched", "input2.sched", "--remote-host", "remote-a", "--dry-run"],
+            stations,
+            channels=[["local-pass"], ["remote-pass"]],
+        )
+        self.assertEqual(result.code, 0)
+        self.assertIn("dry run", result.err)
+        self.assertIn("satellite=remote-pass", result.out)
+        self.assertTrue(stations[None].untouched)
+        self.assertTrue(stations["remote-a"].untouched)
 
 
 class CoschedWriteSafetyTests(unittest.TestCase):
@@ -1780,28 +1515,6 @@ class CoschedWriteSafetyTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     cosched.write_raw_schedule("local_station", "payload")
             self.assertEqual(target.read_text(encoding="utf-8"), "original")
-
-    def test_get_telemetry_chain_map_is_lazy_and_cached(self):
-        # The chain map must not be read at import time, and must be loaded once.
-        cosched = load_cosched_module()
-        loader = Mock(return_value={"ahrpt": 9})
-        with patch.object(cosched, "load_telemetry_chain_map", loader):
-            first = cosched.get_telemetry_chain_map()
-            second = cosched.get_telemetry_chain_map()
-        loader.assert_called_once_with()
-        self.assertIs(first, second)
-        self.assertEqual(cosched.telemetry_to_chain("AHRPT"), 9)
-
-    def test_describe_push_plan_orders_skips_and_uses_chain_map(self):
-        cosched = load_cosched_module()
-        late = make_pass(cosched, datetime(2099, 1, 1, 12, 20, 0), 120, 1, sat="late")
-        zero = make_pass(cosched, datetime(2099, 1, 1, 12, 10, 0), 0, 2, sat="zero")
-        early = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 3, sat="early")
-        lines = cosched.describe_push_plan([late, zero, early], chain_map={"ahrpt": 7})
-        self.assertEqual(len(lines), 2)
-        self.assertIn("satellite=early", lines[0])
-        self.assertIn("chain=7", lines[0])
-        self.assertIn("satellite=late", lines[1])
 
 
 if __name__ == "__main__":

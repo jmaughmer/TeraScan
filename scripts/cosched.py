@@ -103,25 +103,30 @@ In both modes:
 - A channel whose schedule ends up empty is never pushed: clearsched and mansched
     are skipped and that station keeps its existing schedule. Use --dry-run to write
     the output files and print the clearsched/mansched plan without touching any
-    station (remote chain maps are still attempted best-effort, without aborting).
-- Telemetry is mapped to chain numbers per station: the local channel uses the local
-    system.config, and each remote channel uses that remote host's own system.config,
-    read over SSH before any schedule is changed. If a remote host cannot be reached at
-    that point, the run aborts without clearing any station. Hosts whose channel has no
-    passes to load are not contacted at all.
+    station. Stations are still checked, but a failed check only prints a warning.
+- Every station with passes to load, the local one included, is checked before any
+    schedule is changed: it must be reachable and have clearsched and mansched. If any
+    check fails, the run aborts without clearing any station. Stations whose channel has
+    no passes to load are not contacted at all.
+- Telemetry is mapped to chain numbers from each station's own system.config, read
+    during that check. If it is missing or has no usable entries, a warning is printed
+    and the built-in chain numbers are used.
+- Repeating a --remote-host is rejected, because its second load would clear its first.
+    Two different names for the same station are not detected.
 - Passes that could not be placed on any channel (past passes, passes blocked by the gap,
     trim, minimum-duration and start-delay limits on all channels, or passes shorter than
     10 seconds) are
     written to /tmp/cosched_not_scheduled in the same
   schedule file format.
-- Remote mansched submissions are batched per host into a single SSH session to reduce
-    connection overhead and timeout risk. The batch stops before any mansched runs if
-    the TeraScan profile cannot be sourced, and stops at the first failing mansched.
+- A remote station is cleared and loaded in a single SSH session, so no second
+    connection can fail once the station has been cleared. The session stops before clearsched if the TeraScan
+    profile cannot be sourced, and stops at the first failing clearsched or mansched. If
+    the connection is lost or times out, the error says that the station's state is unknown.
 
 All subprocess calls (clearsched, mansched, listsched, remote SSH) use
---timeout-secs (default: 120), except a remote mansched batch: because all of a host's
-mansched calls share one SSH session, it gets --timeout-secs plus
---remote-batch-secs-per-pass (default: 10) for each pass in the batch. SSH connection
+--timeout-secs (default: 120), except a remote load: because clearsched and all of a
+host's mansched calls share one SSH session, it gets --timeout-secs twice plus
+--remote-batch-secs-per-pass (default: 10) for each pass. SSH connection
 and keepalive behavior are configurable with --ssh-connect-timeout,
 --ssh-keepalive-interval, and --ssh-keepalive-count-max. Remote commands source
 /opt/terascan/etc/tscan.bash_profile before executing.
@@ -147,21 +152,19 @@ import socket
 import subprocess
 import sys
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional, Set, Tuple
+from typing import Callable, List, Dict, Optional, Set, Tuple
 
 
 HEADER = "#  state  pri  satel    telem       date    day    time    durat  post_process"
-TIMEOUT_SECS = 120  # per subprocess call
-REMOTE_BATCH_SECS_PER_PASS = 10  # extra timeout per pass for a remote mansched batch
-SSH_CONNECT_TIMEOUT = 30
-SSH_SERVER_ALIVE_INTERVAL = 30
-SSH_SERVER_ALIVE_COUNT_MAX = 3
 LISTSCHED = "/opt/terascan/bin/listsched"   # listsched binary path
 RESCHED = "/opt/terascan/bin/resched"       # resched binary path (fetch pre-step)
+CLEARSCHED = "/opt/terascan/bin/clearsched" # clearsched binary path
+MANSCHED = "/opt/terascan/bin/mansched"     # mansched binary path
+PROFILE = "/opt/terascan/etc/tscan.bash_profile"  # TeraScan environment for bash
+SSH_FAILED = 255  # ssh's own exit status when the connection fails or is lost
 SCHED_DIR = "/tmp"                           # directory for fetched .sched files
 SYSTEM_CONFIG = "/opt/terascan/pass/config/system.config"  # TeraScan system config
 DEFAULT_CHAIN = 1
-RUN_RESCHED_BEFORE_LISTSCHED = True
 
 _FALLBACK_CHAIN_MAP = {
     "aquadb": 1,
@@ -173,66 +176,42 @@ _FALLBACK_CHAIN_MAP = {
 }
 
 
-def _chain_map_from_config(cfg):
-    # type: (configparser.RawConfigParser) -> Dict[str, int]
-    """Return the telemetry-name -> chain-number entries found in a parsed system.config."""
-    result = {}  # type: Dict[str, int]
+def chain_map_from_config(text: str, station_name: str) -> Dict[str, int]:
+    """Return the telemetry-name -> chain-number map in the text of a station's system.config.
+
+    Numeric sections (e.g. ``[1]``, ``[2]``) are chains and their telemetry.name is the
+    key, in lowercase. If the text has no usable entries, warns and returns the built-in
+    map instead.
+    """
+    chain_map = {}  # type: Dict[str, int]
+    cfg = configparser.RawConfigParser()
+    try:
+        cfg.read_string(text)
+    except configparser.Error as exc:
+        print(
+            "WARNING: could not parse {} on {}: {}; using built-in defaults".format(
+                SYSTEM_CONFIG, station_name, exc
+            ),
+            file=sys.stderr,
+        )
+        return _FALLBACK_CHAIN_MAP
     for section in cfg.sections():
         try:
             chain = int(section)
         except ValueError:
             continue  # skip non-numeric sections (e.g. [antenna-1], [system])
-        if cfg.has_option(section, "telemetry.name"):
-            telem = cfg.get(section, "telemetry.name").strip().lower()
-            if telem:
-                result[telem] = chain
-    return result
-
-
-def load_telemetry_chain_map(path=SYSTEM_CONFIG, default=None):
-    # type: (str, Optional[Dict[str, int]]) -> Dict[str, int]
-    """Build a telemetry-name -> chain-number map from a TeraScan system.config file.
-
-    Reads the INI-format system.config and returns a dict mapping lowercase
-    telemetry names to their integer chain numbers derived from numeric section
-    headers (e.g. ``[1]``, ``[2]``).  Falls back to *default* when the file
-    cannot be read, is missing, or yields no usable entries.
-
-    Args:
-        path: Path to the system.config file (default: SYSTEM_CONFIG).
-        default: Mapping returned when the file is unavailable or empty.
-                 Defaults to _FALLBACK_CHAIN_MAP when not supplied.
-
-    Returns:
-        A dict mapping telemetry name (str, lowercase) -> chain number (int).
-    """
-    if default is None:
-        default = _FALLBACK_CHAIN_MAP
-    try:
-        cfg = configparser.RawConfigParser()
-        cfg.read(path)
-        result = _chain_map_from_config(cfg)
-        return result if result else default
-    except Exception as exc:
-        print("WARNING: could not load telemetry chain map from {}: {}".format(path, exc),
-              file=sys.stderr)
-        return default
-
-
-_TELEMETRY_CHAIN_MAP = None  # type: Optional[Dict[str, int]]
-
-
-def get_telemetry_chain_map():
-    # type: () -> Dict[str, int]
-    """Return the local telemetry -> chain map, loading it from system.config on first use.
-
-    Loaded lazily (not at import) so importing this module never touches the
-    filesystem; --help and the unit tests stay side-effect free.
-    """
-    global _TELEMETRY_CHAIN_MAP
-    if _TELEMETRY_CHAIN_MAP is None:
-        _TELEMETRY_CHAIN_MAP = load_telemetry_chain_map()
-    return _TELEMETRY_CHAIN_MAP
+        telem = cfg.get(section, "telemetry.name", fallback="").strip().lower()
+        if telem:
+            chain_map[telem] = chain
+    if not chain_map:
+        print(
+            "WARNING: no telemetry chain map in {} on {}; using built-in defaults".format(
+                SYSTEM_CONFIG, station_name
+            ),
+            file=sys.stderr,
+        )
+        return _FALLBACK_CHAIN_MAP
+    return chain_map
 
 
 class Pass:
@@ -752,107 +731,78 @@ def write_schedule(path: str, passes: List[Pass]) -> None:
         f.write("\n".join(lines).rstrip() + "\n")
 
 
-def clear_tschedule() -> None:
-    """Purge the local TeraScan schedule by running clearsched.
+class StationSettings:
+    """The timeouts, SSH options and fetch behaviour every station in a run shares."""
 
-    Checks that the clearsched binary exists and is executable before running.
-    Prints stdout on success. Raises RuntimeError on failure or timeout.
+    def __init__(
+        self,
+        timeout_secs=120,                # type: int
+        remote_batch_secs_per_pass=10,   # type: int
+        ssh_connect_timeout=30,          # type: int
+        ssh_keepalive_interval=30,       # type: int
+        ssh_keepalive_count_max=3,       # type: int
+        run_resched=True,                # type: bool
+    ):
+        self.timeout_secs = timeout_secs  # per subprocess call
+        self.remote_batch_secs_per_pass = remote_batch_secs_per_pass  # added per pass in a remote batch
+        self.ssh_connect_timeout = ssh_connect_timeout
+        self.ssh_keepalive_interval = ssh_keepalive_interval
+        self.ssh_keepalive_count_max = ssh_keepalive_count_max
+        self.run_resched = run_resched  # run resched before listsched when fetching
+
+
+def _run_process(argv: List[str], timeout: int, what: str, where: str = ""):
+    """Run argv and return the finished process, whatever its exit status.
+
+    Raises RuntimeError, naming the step as what, if it cannot start or times out.
     """
-    cmd = "/opt/terascan/bin/clearsched"
-    if not (os.path.isfile(cmd) and os.access(cmd, os.X_OK)):
-        raise RuntimeError("Command not found or not executable: {}".format(cmd))
     try:
-        print(f"Running: {cmd}")
-        result = subprocess.run(
-            [cmd],
+        return subprocess.run(
+            argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
-            timeout=TIMEOUT_SECS,
+            timeout=timeout,
         )
+    except FileNotFoundError:
+        raise RuntimeError("{} not found on PATH".format(argv[0]))
     except subprocess.TimeoutExpired:
-        raise RuntimeError("Command timed out after {}s: {}".format(TIMEOUT_SECS, cmd))
+        raise RuntimeError("{} timed out after {}s{}".format(what, timeout, where))
     except Exception as e:
-        raise RuntimeError("Error running command: {}".format(e))
-
-    if result.stdout:
-        print(result.stdout.strip())
-    if result.returncode != 0:
-        err = result.stderr.strip() if result.stderr else ""
-        raise RuntimeError(
-            "Command exited with status {}{}".format(
-                result.returncode,
-                ": {}".format(err) if err else "",
-            )
-        )
-    print("Cleared terascan schedule")
+        raise RuntimeError("Error running {}: {}".format(what, e))
 
 
-def ssh_command(host: str, remote_cmd: str) -> List[str]:
-    """Return the ssh argv used for every remote call (batch mode, timeouts, keepalives)."""
-    return [
-        "ssh",
-        "-n",
-        "-q",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout={}".format(SSH_CONNECT_TIMEOUT),
-        "-o",
-        "ServerAliveInterval={}".format(SSH_SERVER_ALIVE_INTERVAL),
-        "-o",
-        "ServerAliveCountMax={}".format(SSH_SERVER_ALIVE_COUNT_MAX),
-        host,
-        remote_cmd,
-    ]
+def _read_output(argv: List[str], timeout: int, what: str) -> str:
+    """Run a command that only reads from a station and return its stdout."""
+    proc = _run_process(argv, timeout, what)
+    if proc.returncode != 0:
+        raise RuntimeError("{} failed (exit {}): {}".format(what, proc.returncode, proc.stderr.strip()))
+    return proc.stdout
 
 
-def clear_remote_tschedule(host: Optional[str] = None) -> None:
-    """Purge terascan schedule on a remote host via ssh.
+def _finish_step(proc, what: str, note: str = "") -> None:
+    """Pass on the stdout of a command that changed a station; raise RuntimeError if it failed.
 
-    Raises RuntimeError on failure or timeout.
+    note is added to the end of the error.
     """
-    if not host:
-        raise RuntimeError("Remote host not provided; cannot run remote clearsched.")
-    cmd = "/opt/terascan/bin/clearsched"
-    try:
-        remote_cmd = "bash -lc " + shlex.quote(
-            "source /opt/terascan/etc/tscan.bash_profile && " + shlex.quote(cmd)
-        )
-        ssh_args = ssh_command(host, remote_cmd)
-        print("Running:", " ".join(ssh_args))
-        result = subprocess.run(
-            ssh_args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            timeout=TIMEOUT_SECS,
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("Remote clearsched timed out after {}s on {}".format(TIMEOUT_SECS, host))
-    except Exception as e:
-        raise RuntimeError("Error running remote clearsched: {}".format(e))
-
-    if result.stdout:
-        print(result.stdout.strip())
-    if result.returncode != 0:
-        err = result.stderr.strip() if result.stderr else ""
+    if proc.stdout:
+        print(proc.stdout.strip())
+    if proc.returncode != 0:
+        err = proc.stderr.strip() if proc.stderr else ""
         raise RuntimeError(
-            "remote clearsched exited with status {}{}".format(
-                result.returncode,
-                ": {}".format(err) if err else "",
-            )
+            "{} exited with status {}{}{}".format(what, proc.returncode, ": {}".format(err) if err else "", note)
         )
-    print("Cleared remote terascan schedule")
 
 
-def telemetry_to_chain(telem: str, chain_map: Optional[Dict[str, int]] = None) -> int:
-    """Map telemetry to a TeraScan chain number using chain_map (default: the local map).
+def _is_executable(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def telemetry_to_chain(telem: str, chain_map: Dict[str, int]) -> int:
+    """Map telemetry to a TeraScan chain number using a station's chain_map.
 
     Unknown telemetry falls back to DEFAULT_CHAIN and prints a warning to stderr.
     """
-    if chain_map is None:
-        chain_map = get_telemetry_chain_map()
     key = (telem or "").strip().lower()
     if key not in chain_map:
         print(
@@ -863,230 +813,228 @@ def telemetry_to_chain(telem: str, chain_map: Optional[Dict[str, int]] = None) -
     return chain_map[key]
 
 
-def fetch_remote_telemetry_chain_map(host, default=None):
-    # type: (str, Optional[Dict[str, int]]) -> Dict[str, int]
-    """Read SYSTEM_CONFIG on a remote host over SSH and return its chain map.
+def mansched_commands(passes: List[Pass], chain_map: Dict[str, int]) -> List[List[str]]:
+    """Return the mansched calls that load passes, in start-time order.
 
-    Remote stations may number their chains differently from the local host, so
-    remote mansched submissions must use the remote station's own mapping. Falls
-    back to *default* (the built-in map) when the remote file is missing,
-    unparseable, or has no usable entries, mirroring load_telemetry_chain_map.
-
-    Raises:
-        RuntimeError: If ssh is not on PATH, the call times out, or SSH fails.
+    chain_map is the telemetry -> chain mapping of the station being loaded.
+    Zero-length passes are left out.
     """
-    if default is None:
-        default = _FALLBACK_CHAIN_MAP
-    remote_cmd = "bash -c " + shlex.quote(
-        "if [ -r {path} ]; then cat {path}; fi".format(path=shlex.quote(SYSTEM_CONFIG))
-    )
-    try:
-        proc = subprocess.run(
-            ssh_command(host, remote_cmd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            timeout=TIMEOUT_SECS,
-            check=False,
-        )
-    except FileNotFoundError:
-        raise RuntimeError("ssh not found on PATH")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("ssh to {} timed out after {}s".format(host, TIMEOUT_SECS))
-    if proc.returncode != 0:
-        raise RuntimeError("ssh to {} failed (exit {}): {}".format(host, proc.returncode, proc.stderr.strip()))
-
-    try:
-        cfg = configparser.RawConfigParser()
-        cfg.read_string(proc.stdout)
-        result = _chain_map_from_config(cfg)
-    except configparser.Error as exc:
-        print("WARNING: could not parse {} on {}: {}".format(SYSTEM_CONFIG, host, exc), file=sys.stderr)
-        return default
-    if not result:
-        print(
-            "WARNING: no telemetry chain map in {} on {}; using built-in defaults".format(SYSTEM_CONFIG, host),
-            file=sys.stderr,
-        )
-        return default
-    return result
-
-
-def build_mansched_args(
-    p: Pass,
-    overrides: Optional[Dict[str, str]] = None,
-    chain_map: Optional[Dict[str, int]] = None,
-) -> List[str]:
-    """Build mansched k=v args with defaults from pass data, allowing overrides.
-
-    chain_map is the telemetry -> chain mapping of the station the pass is loaded
-    on; it defaults to the local station's map.
-    """
-    overrides = overrides or {}
-    start_dt = p.out_start or p.start
-    dur_s = p.out_dur_s if p.out_dur_s is not None else p.dur_s
-
-    telemetry = overrides.get("telemetry", p.telem)
-    satellite = overrides.get("satellite", p.sat)
-    chain = overrides.get("chain")
-    if chain is None:
-        chain = telemetry_to_chain(telemetry, chain_map)
-    # Ensure chain is str for command assembly
-    chain_str = str(chain)
-
-    start_date = overrides.get("start_date", start_dt.strftime("%Y/%m/%d"))
-    start_time = overrides.get("start_time", start_dt.strftime("%H:%M:%S"))
-    duration = overrides.get("duration", seconds_to_mmss(dur_s))
-    priority = overrides.get("priority", str(p.pri))
-    orbit_number = overrides.get("orbit_number", "0")
-
-    return [
-        f"telemetry={telemetry}",
-        f"satellite={satellite}",
-        f"chain={chain_str}",
-        f"start_date={start_date}",
-        f"start_time={start_time}",
-        f"duration={duration}",
-        f"priority={priority}",
-        f"orbit_number={orbit_number}",
-    ]
-
-
-def push_schedule_to_mansched(passes: List[Pass], overrides: Optional[Dict[str, str]] = None) -> None:
-    """Invoke mansched once per pass using defaults/overrides.
-
-    Raises RuntimeError if mansched cannot be executed successfully.
-    """
-    cmd = "/opt/terascan/bin/mansched"
-    if not (os.path.isfile(cmd) and os.access(cmd, os.X_OK)):
-        raise RuntimeError("Command not found or not executable: {}".format(cmd))
-
-    ordered = sorted(passes, key=lambda x: x.out_start or x.start)
-    for p in ordered:
-        dur_s = p.out_dur_s if p.out_dur_s is not None else p.dur_s
-        if dur_s <= 0:
-            continue  # skip zero-length passes
-        args = [cmd] + build_mansched_args(p, overrides)
-        print("Running:", " ".join(args))
-        try:
-            result = subprocess.run(
-                args,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                timeout=TIMEOUT_SECS,
-            )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("mansched timed out after {}s".format(TIMEOUT_SECS))
-        except Exception as e:
-            raise RuntimeError("Error running mansched: {}".format(e))
-
-        if result.stdout:
-            print(result.stdout.strip())
-        if result.returncode != 0:
-            err = result.stderr.strip() if result.stderr else ""
-            raise RuntimeError(
-                "mansched exited with status {}{}".format(
-                    result.returncode,
-                    ": {}".format(err) if err else "",
-                )
-            )
-
-
-def remote_batch_timeout(n_passes: int) -> int:
-    """Return the timeout for a remote mansched batch of n_passes.
-
-    The whole batch runs in one SSH session, so a single --timeout-secs budget
-    would be shared by every mansched call and a long schedule could time out
-    after clearsched had already emptied the host. The batch gets the base
-    timeout plus REMOTE_BATCH_SECS_PER_PASS for each pass instead.
-    """
-    return TIMEOUT_SECS + n_passes * REMOTE_BATCH_SECS_PER_PASS
-
-
-def push_schedule_to_remote_mansched(
-    passes: List[Pass],
-    host: str,
-    overrides: Optional[Dict[str, str]] = None,
-    chain_map: Optional[Dict[str, int]] = None,
-) -> None:
-    """Invoke mansched over ssh on the given host once per pass using defaults/overrides.
-
-    chain_map should be the remote host's own telemetry -> chain mapping (see
-    fetch_remote_telemetry_chain_map); it defaults to the local map.
-
-    Raises RuntimeError if the remote batch cannot be executed successfully.
-    """
-    if not host:
-        raise RuntimeError("Remote host not provided; cannot run remote mansched.")
-    cmd = "/opt/terascan/bin/mansched"
-    try:
-        # Sort by start time to submit in time order, then run in a single SSH session
-        # to avoid per-pass connection overhead on high-latency links.
-        ordered = sorted(passes, key=lambda x: x.out_start or x.start)
-        remote_lines = []
-        for p in ordered:
-            dur_s = p.out_dur_s if p.out_dur_s is not None else p.dur_s
-            if dur_s <= 0:
-                continue  # skip zero-length passes
-            tokens = [cmd] + build_mansched_args(p, overrides, chain_map)
-            remote_lines.append(" ".join(shlex.quote(t) for t in tokens))
-
-        if not remote_lines:
-            print("No remote passes to schedule; skipping remote mansched.")
-            return
-
-        # Stop before any mansched runs if the profile cannot be sourced, then enable
-        # errexit so the batch stops at the first failing mansched. set -e comes after
-        # the source so it does not apply to commands inside the TeraScan profile.
-        remote_script = (
-            "source /opt/terascan/etc/tscan.bash_profile || "
-            "{ echo 'failed to source /opt/terascan/etc/tscan.bash_profile' >&2; exit 1; }\n"
-            "set -e\n"
-        ) + "\n".join(remote_lines)
-        remote_cmd = "bash -lc " + shlex.quote(remote_script)
-        ssh_args = ssh_command(host, remote_cmd)
-        batch_timeout = remote_batch_timeout(len(remote_lines))
-        print(
-            "Running remote mansched batch for {} pass(es) on {} (timeout {}s)".format(
-                len(remote_lines), host, batch_timeout
-            )
-        )
-        result = subprocess.run(
-            ssh_args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            timeout=batch_timeout,
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("remote mansched timed out after {}s on {}".format(batch_timeout, host))
-    except Exception as e:
-        raise RuntimeError("Error running remote mansched: {}".format(e))
-
-    if result.stdout:
-        print(result.stdout.strip())
-    if result.returncode != 0:
-        err = result.stderr.strip() if result.stderr else ""
-        raise RuntimeError(
-            "remote mansched exited with status {}{}".format(
-                result.returncode,
-                ": {}".format(err) if err else "",
-            )
-        )
-
-
-def describe_push_plan(passes: List[Pass], chain_map: Optional[Dict[str, int]] = None) -> List[str]:
-    """Return the mansched command lines a push would run, in push order (for --dry-run)."""
-    lines = []  # type: List[str]
-    ordered = sorted(passes, key=lambda x: x.out_start or x.start)
-    for p in ordered:
+    commands = []  # type: List[List[str]]
+    for p in sorted(passes, key=lambda x: x.out_start or x.start):
+        start = p.out_start or p.start
         dur_s = p.out_dur_s if p.out_dur_s is not None else p.dur_s
         if dur_s <= 0:
             continue
-        args = ["/opt/terascan/bin/mansched"] + build_mansched_args(p, None, chain_map)
-        lines.append(" ".join(shlex.quote(t) for t in args))
-    return lines
+        commands.append([
+            MANSCHED,
+            "telemetry={}".format(p.telem),
+            "satellite={}".format(p.sat),
+            "chain={}".format(telemetry_to_chain(p.telem, chain_map)),
+            "start_date={}".format(start.strftime("%Y/%m/%d")),
+            "start_time={}".format(start.strftime("%H:%M:%S")),
+            "duration={}".format(seconds_to_mmss(dur_s)),
+            "priority={}".format(p.pri),
+            "orbit_number=0",
+        ])
+    return commands
+
+
+def shell_line(argv: List[str]) -> str:
+    """Return argv as one shell-quoted line."""
+    return " ".join(shlex.quote(token) for token in argv)
+
+
+class Load:
+    """The replacement of one station's pass schedule, ready to run.
+
+    commands are the mansched calls run() makes, in order, once the station is cleared.
+    problem says why the station cannot be loaded, or is None. A load with a problem
+    still lists its commands, using the built-in chain numbers, but refuses to run.
+    """
+
+    def __init__(self, commands, clear_and_load, problem=None):
+        # type: (List[List[str]], Callable[[List[List[str]]], None], Optional[str]) -> None
+        self.commands = commands
+        self.problem = problem
+        self._clear_and_load = clear_and_load
+
+    def run(self) -> None:
+        """Clear the station, then load every pass. Raises RuntimeError at the first failure.
+
+        A load with no commands leaves the station untouched instead of emptying it.
+        """
+        if self.problem is not None:
+            raise RuntimeError(self.problem)
+        if self.commands:
+            self._clear_and_load(self.commands)
+
+
+class Station:
+    """A TeraScan host whose pass schedule can be fetched and replaced.
+
+    fetch() and prepare() change no schedule; only running the Load that prepare()
+    returns does.
+    """
+
+    def __init__(self, name: str, settings: StationSettings):
+        self.name = name
+        self._settings = settings
+
+    def fetch(self) -> str:
+        """Return the station's current schedule as listsched prints it, or raise RuntimeError."""
+        raise NotImplementedError
+
+    def prepare(self, passes: List[Pass]) -> Load:
+        """Check the station and return the load that would replace its schedule with passes."""
+        problem = None  # type: Optional[str]
+        try:
+            chain_map = self._check()
+        except RuntimeError as exc:
+            problem = str(exc)
+            chain_map = _FALLBACK_CHAIN_MAP
+        return Load(mansched_commands(passes, chain_map), self._clear_and_load, problem)
+
+    def _check(self) -> Dict[str, int]:
+        """Confirm the station can be loaded and return its telemetry -> chain map.
+
+        Changes nothing. Raises RuntimeError if the station cannot be reached or lacks
+        clearsched or mansched.
+        """
+        raise NotImplementedError
+
+    def _clear_and_load(self, commands: List[List[str]]) -> None:
+        """Clear the station's schedule and run commands, or raise RuntimeError."""
+        raise NotImplementedError
+
+
+class LocalStation(Station):
+    """The station this script runs on.
+
+    clearsched and mansched run directly, one process per call, without the TeraScan
+    profile; a RemoteStation sources the profile first.
+    """
+
+    def __init__(self, settings: StationSettings):
+        super().__init__("local station", settings)
+
+    def fetch(self) -> str:
+        cmd = "source {} && ".format(PROFILE)
+        if self._settings.run_resched:
+            if not _is_executable(RESCHED):
+                raise RuntimeError("resched not found or not executable at {}".format(RESCHED))
+            cmd += "{} && ".format(shlex.quote(RESCHED))
+        cmd += shlex.quote(LISTSCHED)
+        return _read_output(["bash", "-c", cmd], self._settings.timeout_secs, "listsched")
+
+    def _check(self) -> Dict[str, int]:
+        for path in (CLEARSCHED, MANSCHED):
+            if not _is_executable(path):
+                raise RuntimeError("Command not found or not executable: {}".format(path))
+        try:
+            with open(SYSTEM_CONFIG, "r", encoding="utf-8", errors="ignore") as f:
+                config = f.read()
+        except OSError:
+            config = ""  # as for a remote station: warn and use the built-in chain numbers
+        return chain_map_from_config(config, self.name)
+
+    def _clear_and_load(self, commands: List[List[str]]) -> None:
+        timeout = self._settings.timeout_secs
+        print("Running: {}".format(CLEARSCHED))
+        _finish_step(_run_process([CLEARSCHED], timeout, "Command", ": {}".format(CLEARSCHED)), "Command")
+        print("Cleared terascan schedule")
+        for command in commands:
+            print("Running:", " ".join(command))
+            _finish_step(_run_process(command, timeout, "mansched"), "mansched")
+
+
+class RemoteStation(Station):
+    """A station reached over SSH, in batch mode so that nothing can prompt.
+
+    Each remote command goes to ssh as a single string. Separate argv elements would be
+    joined with spaces, breaking the remote shell's parsing of the operators in them.
+    """
+
+    def __init__(self, host: str, settings: StationSettings):
+        super().__init__(host, settings)
+        self._host = host
+
+    def fetch(self) -> str:
+        script = "source {} && ".format(PROFILE)
+        if self._settings.run_resched:
+            script += (
+                "if [ ! -x {resched} ]; then "
+                "echo 'resched not found or not executable at {resched}' >&2; "
+                "exit 127; "
+                "fi && {resched} && "
+            ).format(resched=shlex.quote(RESCHED))
+        script += shlex.quote(LISTSCHED)
+        return self._read("bash -lc " + shlex.quote(script))
+
+    def _check(self) -> Dict[str, int]:
+        script = (
+            "for cmd in {clearsched} {mansched}; do "
+            "if [ ! -f $cmd ] || [ ! -x $cmd ]; then "
+            "echo \"Command not found or not executable: $cmd\" >&2; exit 127; "
+            "fi; done; "
+            "if [ -r {config} ]; then cat {config}; fi"
+        ).format(
+            clearsched=shlex.quote(CLEARSCHED), mansched=shlex.quote(MANSCHED), config=shlex.quote(SYSTEM_CONFIG)
+        )
+        return chain_map_from_config(self._read("bash -c " + shlex.quote(script)), self.name)
+
+    def _clear_and_load(self, commands: List[List[str]]) -> None:
+        # One session does it all, so no second connection can fail once the station is empty.
+        # Stop before clearing if the profile cannot be sourced, then enable errexit so
+        # the script stops at the first failure. set -e comes after the source so it does
+        # not apply to commands inside the TeraScan profile.
+        script = (
+            "source {profile} || {{ echo 'failed to source {profile}' >&2; exit 1; }}\n"
+            "set -e\n"
+            "{clearsched} || {{ status=$?; echo 'clearsched failed' >&2; exit $status; }}\n"
+        ).format(profile=PROFILE, clearsched=shlex.quote(CLEARSCHED))
+        script += "\n".join(shell_line(command) for command in commands)
+        # --timeout-secs each for clearsched and the mansched batch, plus an allowance per
+        # pass. A fixed timeout could expire on a long schedule after the station is cleared.
+        timeout = 2 * self._settings.timeout_secs + len(commands) * self._settings.remote_batch_secs_per_pass
+        print(
+            "Running remote clearsched and mansched batch for {} pass(es) on {} (timeout {}s)".format(
+                len(commands), self._host, timeout
+            )
+        )
+        unknown = "; the state of its schedule is unknown: it may be unchanged, cleared or partly loaded"
+        proc = _run_process(
+            self._ssh("bash -lc " + shlex.quote(script)),
+            timeout,
+            "remote load",
+            " on {}{}".format(self._host, unknown),
+        )
+        _finish_step(proc, "remote load", unknown if proc.returncode == SSH_FAILED else "")
+
+    def _read(self, remote_cmd: str) -> str:
+        return _read_output(self._ssh(remote_cmd), self._settings.timeout_secs, "ssh to {}".format(self._host))
+
+    def _ssh(self, remote_cmd: str) -> List[str]:
+        """Return the ssh argv used for every remote call (batch mode, timeouts, keepalives)."""
+        return [
+            "ssh",
+            "-n",
+            "-q",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout={}".format(self._settings.ssh_connect_timeout),
+            "-o",
+            "ServerAliveInterval={}".format(self._settings.ssh_keepalive_interval),
+            "-o",
+            "ServerAliveCountMax={}".format(self._settings.ssh_keepalive_count_max),
+            self._host,
+            remote_cmd,
+        ]
+
+
+def make_station(host: Optional[str], settings: StationSettings) -> Station:
+    """Return the station at an SSH host, or the local station when host is None."""
+    return LocalStation(settings) if host is None else RemoteStation(host, settings)
 
 
 def default_output_paths(input1: str, n: int) -> List[str]:
@@ -1116,86 +1064,6 @@ def ensure_unique_label(base_label: str, used_labels: Set[str]) -> str:
     return candidate
 
 
-def fetch_local_schedule() -> str:
-    """Run listsched locally, sourcing the TeraScan profile, and return its stdout.
-
-    Raises:
-        RuntimeError: If the binary is not found, the call times out, or
-            listsched exits with a non-zero status.
-    """
-    if RUN_RESCHED_BEFORE_LISTSCHED:
-        if not (os.path.isfile(RESCHED) and os.access(RESCHED, os.X_OK)):
-            raise RuntimeError("resched not found or not executable at {}".format(RESCHED))
-
-    cmd = "source /opt/terascan/etc/tscan.bash_profile && "
-    if RUN_RESCHED_BEFORE_LISTSCHED:
-        cmd += "{} && {}".format(shlex.quote(RESCHED), shlex.quote(LISTSCHED))
-    else:
-        cmd += shlex.quote(LISTSCHED)
-
-    try:
-        proc = subprocess.run(
-            ["bash", "-c", cmd],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            timeout=TIMEOUT_SECS,
-            check=False,
-        )
-    except FileNotFoundError:
-        raise RuntimeError("listsched not found at {}".format(LISTSCHED))
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("listsched timed out after {}s".format(TIMEOUT_SECS))
-    if proc.returncode != 0:
-        raise RuntimeError("listsched failed (exit {}): {}".format(proc.returncode, proc.stderr.strip()))
-    return proc.stdout
-
-
-def fetch_remote_schedule(host: str) -> str:
-    """Run listsched on a remote host via SSH and return its stdout.
-
-    The entire remote command is passed as a single string to SSH so the
-    remote shell receives both the profile source and the binary invocation
-    intact (splitting into separate argv elements causes SSH to join them
-    with spaces, breaking shell parsing of the operator between them).
-
-    Args:
-        host: SSH target in 'host' or 'user@host' form.
-
-    Raises:
-        RuntimeError: If ssh is not on PATH, the call times out, or the
-            remote command exits with a non-zero status.
-    """
-    remote_inner = "source /opt/terascan/etc/tscan.bash_profile && "
-    if RUN_RESCHED_BEFORE_LISTSCHED:
-        remote_inner += (
-            "if [ ! -x {resched} ]; then "
-            "echo 'resched not found or not executable at {resched}' >&2; "
-            "exit 127; "
-            "fi && {resched} && {listsched}"
-        ).format(resched=shlex.quote(RESCHED), listsched=shlex.quote(LISTSCHED))
-    else:
-        remote_inner += shlex.quote(LISTSCHED)
-
-    remote_cmd = "bash -lc " + shlex.quote(remote_inner)
-    try:
-        proc = subprocess.run(
-            ssh_command(host, remote_cmd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            timeout=TIMEOUT_SECS,
-            check=False,
-        )
-    except FileNotFoundError:
-        raise RuntimeError("ssh not found on PATH")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("ssh to {} timed out after {}s".format(host, TIMEOUT_SECS))
-    if proc.returncode != 0:
-        raise RuntimeError("ssh to {} failed (exit {}): {}".format(host, proc.returncode, proc.stderr.strip()))
-    return proc.stdout
-
-
 def write_raw_schedule(label: str, content: str) -> str:
     """Write raw listsched output to SCHED_DIR/<label>.sched and return the path.
 
@@ -1221,9 +1089,10 @@ def write_raw_schedule(label: str, content: str) -> str:
     return path
 
 
-def main():
-    global TIMEOUT_SECS, SSH_CONNECT_TIMEOUT, SSH_SERVER_ALIVE_INTERVAL, SSH_SERVER_ALIVE_COUNT_MAX
-    global RUN_RESCHED_BEFORE_LISTSCHED, REMOTE_BATCH_SECS_PER_PASS
+def main(make_station=make_station):
+    # type: (Callable[[Optional[str], StationSettings], Station]) -> None
+    """Run the command line. Tests pass their own make_station to stand in for real stations."""
+    defaults = StationSettings()
     ap = argparse.ArgumentParser(
         description=(
             "Co-schedule satellite pass lists into one or more gap-constrained schedules. "
@@ -1273,22 +1142,23 @@ def main():
     ap.add_argument(
         "--timeout-secs",
         type=int,
-        default=TIMEOUT_SECS,
+        default=defaults.timeout_secs,
         help=(
             "Subprocess timeout in seconds for clearsched/mansched/listsched/ssh calls (default: 120). "
-            "A remote mansched batch also gets --remote-batch-secs-per-pass for each pass."
+            "Loading a remote station takes one ssh call, which gets twice this plus "
+            "--remote-batch-secs-per-pass for each pass."
         ),
     )
-    ap.add_argument("--ssh-connect-timeout", type=int, default=SSH_CONNECT_TIMEOUT, help="SSH connection timeout in seconds (default: 30)")
-    ap.add_argument("--ssh-keepalive-interval", type=int, default=SSH_SERVER_ALIVE_INTERVAL, help="SSH ServerAliveInterval in seconds (default: 30)")
-    ap.add_argument("--ssh-keepalive-count-max", type=int, default=SSH_SERVER_ALIVE_COUNT_MAX, help="SSH ServerAliveCountMax (default: 3)")
+    ap.add_argument("--ssh-connect-timeout", type=int, default=defaults.ssh_connect_timeout, help="SSH connection timeout in seconds (default: 30)")
+    ap.add_argument("--ssh-keepalive-interval", type=int, default=defaults.ssh_keepalive_interval, help="SSH ServerAliveInterval in seconds (default: 30)")
+    ap.add_argument("--ssh-keepalive-count-max", type=int, default=defaults.ssh_keepalive_count_max, help="SSH ServerAliveCountMax (default: 3)")
     ap.add_argument(
         "--remote-batch-secs-per-pass",
         type=int,
-        default=REMOTE_BATCH_SECS_PER_PASS,
+        default=defaults.remote_batch_secs_per_pass,
         help=(
-            "Extra timeout in seconds per pass for each remote mansched batch, added to --timeout-secs "
-            "(default: {})".format(REMOTE_BATCH_SECS_PER_PASS)
+            "Extra timeout in seconds per pass when loading a remote station, added to twice --timeout-secs "
+            "(default: {})".format(defaults.remote_batch_secs_per_pass)
         ),
     )
     ap.add_argument(
@@ -1364,6 +1234,10 @@ def main():
         except ValueError:
             ap.error("--sat-priority priority must be an integer, got: {!r}".format(pri_str.strip()))
 
+    for host in args.remote_hosts:
+        if args.remote_hosts.count(host) > 1:
+            ap.error("--remote-host {} is given more than once; its second load would clear its first".format(host))
+
     if args.gap < 0:
         ap.error("--gap must be >= 0")
     if args.max_trim < 0:
@@ -1386,12 +1260,14 @@ def main():
     if args.remote_batch_secs_per_pass < 0:
         ap.error("--remote-batch-secs-per-pass must be >= 0")
 
-    TIMEOUT_SECS = args.timeout_secs
-    SSH_CONNECT_TIMEOUT = args.ssh_connect_timeout
-    SSH_SERVER_ALIVE_INTERVAL = args.ssh_keepalive_interval
-    SSH_SERVER_ALIVE_COUNT_MAX = args.ssh_keepalive_count_max
-    REMOTE_BATCH_SECS_PER_PASS = args.remote_batch_secs_per_pass
-    RUN_RESCHED_BEFORE_LISTSCHED = not args.no_resched
+    settings = StationSettings(
+        timeout_secs=args.timeout_secs,
+        remote_batch_secs_per_pass=args.remote_batch_secs_per_pass,
+        ssh_connect_timeout=args.ssh_connect_timeout,
+        ssh_keepalive_interval=args.ssh_keepalive_interval,
+        ssh_keepalive_count_max=args.ssh_keepalive_count_max,
+        run_resched=not args.no_resched,
+    )
 
     # Station schedules and fetched files can contain operational data; keep
     # new files private to the running user even in world-writable /tmp.
@@ -1401,7 +1277,7 @@ def main():
         # Fetch mode: run listsched locally and on each remote host, write raw
         # output to SCHED_DIR, then use those paths as inputs for scheduling.
         input_paths = []             # type: List[str]
-        channel_targets = []         # type: List[Tuple[str, Optional[str]]]
+        channel_stations = []        # type: List[Optional[Station]]
         channel_slots = []           # type: List[int]  # 0 = local, k = --remote-host #k
         n_slots = 1 + len(args.remote_hosts)
         used_labels = set()          # type: Set[str]
@@ -1412,14 +1288,15 @@ def main():
             "local_{}".format(sanitize_label(socket.gethostname())),
             used_labels,
         )
+        station = make_station(None, settings)
         try:
-            content = fetch_local_schedule()
+            content = station.fetch()
             if not schedule_content_has_passes(content):
                 raise RuntimeError("local schedule fetch returned no pass entries")
             path = write_raw_schedule(local_label, content)
             print(f"Fetched local schedule to {path}")
             input_paths.append(path)
-            channel_targets.append(("local", None))
+            channel_stations.append(station)
             channel_slots.append(0)
         except Exception as e:
             print(f"ERROR fetching local schedule: {e}", file=sys.stderr)
@@ -1431,14 +1308,15 @@ def main():
                 "remote_{}".format(sanitize_label(host)),
                 used_labels,
             )
+            station = make_station(host, settings)
             try:
-                content = fetch_remote_schedule(host)
+                content = station.fetch()
                 if not schedule_content_has_passes(content):
                     raise RuntimeError("remote schedule fetch returned no pass entries")
                 path = write_raw_schedule(label, content)
                 print(f"Fetched remote schedule from {host} to {path}")
                 input_paths.append(path)
-                channel_targets.append(("remote", host))
+                channel_stations.append(station)
                 channel_slots.append(slot)
             except Exception as e:
                 print(f"ERROR fetching schedule from {host}: {e}", file=sys.stderr)
@@ -1454,13 +1332,12 @@ def main():
         if not args.inputs:
             ap.error("at least one input file is required (or use --fetch to retrieve schedules automatically)")
         input_paths = args.inputs
-        channel_targets = [("local", None)]  # type: List[Tuple[str, Optional[str]]]
-        for i in range(1, len(input_paths)):
-            host_idx = i - 1
-            if host_idx < len(args.remote_hosts):
-                channel_targets.append(("remote", args.remote_hosts[host_idx]))
-            else:
-                channel_targets.append(("unmapped", None))
+        # Channel 1 is the local station, then one per --remote-host in order. Channels
+        # beyond that have no station and are only written to their output file.
+        hosts = [None] + args.remote_hosts  # type: List[Optional[str]]
+        channel_stations = [
+            make_station(hosts[i], settings) if i < len(hosts) else None for i in range(len(input_paths))
+        ]
         channel_slots = list(range(len(input_paths)))
         n_slots = len(input_paths)
 
@@ -1489,21 +1366,7 @@ def main():
     local_excl = {s.lower() for s in args.local_exclude_sats}
     remote_excl = {s.lower() for s in args.remote_exclude_sats}
 
-    channel_exclude_sats = []
-    for i in range(n_channels):
-        excl = set(global_excl)
-        if args.fetch:
-            target_kind, _ = channel_targets[i]
-            if target_kind == "local":
-                excl |= local_excl
-            elif target_kind == "remote":
-                excl |= remote_excl
-        else:
-            if i == 0:
-                excl |= local_excl
-            else:
-                excl |= remote_excl
-        channel_exclude_sats.append(excl)
+    channel_exclude_sats = [global_excl | (local_excl if slot == 0 else remote_excl) for slot in channel_slots]
 
     for i, excl in enumerate(channel_exclude_sats, start=1):
         if excl:
@@ -1536,8 +1399,8 @@ def main():
     # Both follow each channel's source slot (in fetch mode: local first, then
     # --remote-host order), so a failed fetch never shifts another source's
     # output onto the wrong path.
-    defaults = default_output_paths(input_paths[0], n_slots)
-    out_paths = [args.outputs[s] if s < len(args.outputs) else defaults[s] for s in channel_slots]
+    default_paths = default_output_paths(input_paths[0], n_slots)
+    out_paths = [args.outputs[s] if s < len(args.outputs) else default_paths[s] for s in channel_slots]
 
     # Write output files
     for i, (ch, path) in enumerate(zip(channels, out_paths), start=1):
@@ -1557,62 +1420,45 @@ def main():
         sys.exit(1)
     print(f"Wrote {len(unscheduled)} unscheduled passes to {not_sched_path}")
 
-    # Read each remote target's own telemetry -> chain map before modifying any
-    # station, so remote passes are loaded on the remote's chain numbers and an
-    # unreachable remote aborts the run before anything is cleared. Hosts whose
-    # channel has no passes are not contacted: there is nothing to load there.
-    remote_chain_maps = {}  # type: Dict[str, Dict[str, int]]
-    for (target_kind, target_host), ch in zip(channel_targets, channels):
-        if target_kind != "remote" or target_host is None or target_host in remote_chain_maps:
+    # Prepare every load, which checks its station, before running any. A station that
+    # cannot be loaded aborts the run before anything is cleared. Stations with no passes
+    # to load are not contacted.
+    loads = []  # type: List[Optional[Load]]
+    for station, ch in zip(channel_stations, channels):
+        if station is None or not ch:
+            loads.append(None)
             continue
-        if not ch:
-            continue
-        try:
-            remote_chain_maps[target_host] = fetch_remote_telemetry_chain_map(target_host)
-        except RuntimeError as exc:
-            if args.dry_run:
-                print(
-                    "WARNING: dry run: could not read {}'s chain map ({}); "
-                    "showing its plan with built-in chain defaults".format(target_host, exc),
-                    file=sys.stderr,
-                )
-                remote_chain_maps[target_host] = _FALLBACK_CHAIN_MAP
-                continue
+        load = station.prepare(ch)
+        if load.problem is not None and args.dry_run:
             print(
-                "ERROR reading telemetry chain map from {}: {}; no schedules were changed.".format(target_host, exc),
+                "WARNING: dry run: {} cannot be loaded ({}); "
+                "showing its plan with built-in chain defaults".format(station.name, load.problem),
+                file=sys.stderr,
+            )
+        elif load.problem is not None:
+            print(
+                "ERROR checking {}: {}; no schedules were changed.".format(station.name, load.problem),
                 file=sys.stderr,
             )
             sys.exit(1)
+        loads.append(load)
 
-    # Push each channel back to its configured target.
-    for i, ch in enumerate(channels, start=1):
-        target_kind, target_host = channel_targets[i - 1]
+    # Load each channel onto its station.
+    for i, (station, ch, load) in enumerate(zip(channel_stations, channels, loads), start=1):
         if not ch:
             print("Channel {} has no passes; not pushing (station schedule left untouched).".format(i))
-            continue
-        try:
-            if args.dry_run:
-                if target_kind == "unmapped":
-                    print(f"No push target configured for channel {i}; skipping push.")
-                    continue
-                where = "local station" if target_kind == "local" else target_host
-                print("DRY RUN channel {}: would clear {} and load:".format(i, where))
-                for line in describe_push_plan(ch, None if target_kind == "local" else remote_chain_maps[target_host]):
-                    print("  " + line)
-                continue
-            if target_kind == "local":
-                clear_tschedule()
-                push_schedule_to_mansched(ch)
-            elif target_kind == "remote":
-                if target_host is None:
-                    raise RuntimeError("No remote host configured for channel {}".format(i))
-                clear_remote_tschedule(target_host)
-                push_schedule_to_remote_mansched(ch, target_host, chain_map=remote_chain_maps[target_host])
-            else:
-                print(f"No push target configured for channel {i}; skipping push.")
-        except RuntimeError as exc:
-            print("ERROR pushing channel {}: {}".format(i, exc), file=sys.stderr)
-            sys.exit(1)
+        elif station is None or load is None:
+            print(f"No push target configured for channel {i}; skipping push.")
+        elif args.dry_run:
+            print("DRY RUN channel {}: would clear {} and load:".format(i, station.name))
+            for command in load.commands:
+                print("  " + shell_line(command))
+        else:
+            try:
+                load.run()
+            except RuntimeError as exc:
+                print("ERROR pushing channel {}: {}".format(i, exc), file=sys.stderr)
+                sys.exit(1)
 
 
 if __name__ == "__main__":
