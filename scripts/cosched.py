@@ -1,147 +1,16 @@
 #!/usr/bin/env python3
-"""
-Co-scheduler: Read one or more satellite schedule files, deduplicate passes, and build
-one or more new schedules maximizing the number of passes while ensuring at least
-190 seconds between passes on each schedule. Start times may only move forward
-(in 10-second steps) and durations may only be reduced (in 10-second steps).
+"""Share satellite passes out between TeraScan stations.
 
-Scheduling rules:
-- Do not delay a pass start by more than --max-start-delay seconds (default: 180).
-    If more delay would be required to satisfy the gap to the previous pass, trim the
-    previous pass duration (in 10-second steps) to create the gap. If even trimming the
-    previous pass within the allowed trim cap cannot create the required gap without
-    exceeding the start-delay cap, the pass is skipped. Only a pass that starts before
-    the new pass's latest allowed start counts as the previous pass; a pass that starts
-    later is never trimmed to make room.
-- Do not reduce any pass's duration by more than --max-trim seconds in total
-    relative to its original duration (default: 180 seconds).
-- Do not trim any pass below --min-duration seconds (default: 180). A pass requested
-    shorter than that is scheduled at full length and never trimmed.
-- A pass that has been placed is never removed to make room for another. It may still be
-    trimmed or delayed within the limits above, even for a lower-priority pass.
-- Passes shorter than 10 seconds floor to 0 seconds, so they are treated as unscheduled
-    and written to /tmp/cosched_not_scheduled.
-- When inserting a pass between two existing passes, the required trailing gap is created
-    by splitting the adjustment between trimming the new pass's stop time and delaying the
-    first following pass's start, so neither pass bears the full cost. The first following
-    pass absorbs as much as its remaining start-delay budget allows; the new pass is
-    trimmed for the remainder. If the cascade from delaying the first following pass
-    exceeds any later pass's start-delay budget, the algorithm falls back to cascade-
-    delaying all following passes without trimming the new pass.
-- Passes whose original start time is in the past (by the host's local clock) are skipped.
-- If one of them is still running, nothing is placed on its station's channel until it ends
-    and the gap has passed.
-- Assignment is greedy: passes are processed in priority order (lower number = higher
-    priority), then by start time within each priority level. Each pass is placed on the
-    channel that allows the earliest adjusted start via greedy append; ties resolved by
-    longest duration, then lowest channel index. If append fails on all channels, an
-    insertion fallback tries every position within each channel, adjusting surrounding
-    passes only when necessary and preferring positions that require no such adjustments.
+Reads one schedule per station, from files or with --fetch from the stations themselves,
+removes duplicate passes, and places the rest on one channel per schedule so that every
+channel keeps its gap between passes. Each channel then replaces its station's schedule
+through clearsched and mansched.
 
-Input format (space-separated, header lines start with '#'):
-#  state  pri  satel    telem       date    day    time    durat  post_process
- 1  sched   3  metop-3   ahrpt    2025/08/18 230  19:08:50  12:50
+docs/cosched.md describes the placement rules, station checks and failure behavior; --help
+lists the options.
 
-The post_process column is ignored, and lines that do not match this layout are skipped.
-
-Assumptions:
-- Duplicate passes are identified by (satellite, telemetry) with start times within 30 seconds
-  of each other. The earlier start time is kept; the lower priority value wins on ties.
-- All passes (sched/confl/etc.) are candidates for scheduling.
-- When adjusting, we adhere to 10-second granularity; times are ceiled, durations are floored.
-
-Usage (file mode):
-    cosched.py <input1> [<input2> ...] [--out <path>] [--out <path>] ... \
-        [--gap 190] [--max-trim 180] [--min-duration 180] [--max-start-delay 180] \
-        [--timeout-secs 120] [--ssh-connect-timeout 30] \
-        [--ssh-keepalive-interval 30] [--ssh-keepalive-count-max 3] \
-        [--remote-batch-secs-per-pass 10] \
-        [--remote-host user@host] [--remote-host user@host2] ... \
-        [--exclude-sat SAT] [--local-exclude-sat SAT] [--remote-exclude-sat SAT] ... \
-        [--sat-priority SAT=PRIORITY] ... [--dry-run]
-
-Satellite exclusion:
-- --exclude-sat SAT        Exclude a satellite from ALL channels (repeat for multiple).
-- --local-exclude-sat SAT  Exclude a satellite from the local channel (channel 1) only.
-- --remote-exclude-sat SAT Exclude a satellite from all remote channels (channels 2+) only.
-
-Exclusions are case-insensitive and are applied during scheduling so excluded passes on
-one channel can still be placed on channels where they are not excluded. In fetch mode,
-local/remote exclusions follow the actual source of each successfully fetched channel,
-even if earlier fetch failures change the surviving channel order.
-
-Satellite priority overrides:
-- --sat-priority SAT=PRIORITY  Override the scheduled priority for a satellite across all
-    channels (repeat for multiple; case-insensitive). Applied after scheduling, before
-    writing output files and submitting to mansched, so it does not change which passes
-    are scheduled or on which channel; it only sets the priority recorded in the outputs
-    and passed to mansched. Unscheduled passes keep their input priority.
-
-Usage (fetch mode):
-    cosched.py --fetch [--remote-host user@host] [--remote-host user@host2] ...
-
-In fetch mode, listsched is run locally and on each --remote-host. The results are written
-to /tmp/local_<hostname>.sched and /tmp/remote_<host>.sched and then used as the channel
-inputs automatically. The number of
-channels equals the number of successfully fetched schedules that contain at least one
-pass entry. Fetches that return only the header are treated as failures.
-By default, /opt/terascan/bin/resched is run before listsched during each fetch.
-Use --no-resched to skip that pre-step.
-
-In both modes:
-- Outputs default to sibling files next to the first input: cosched_out_1 ... cosched_out_N.
-- In fetch mode, --out values and default output names follow the source each channel
-    was fetched from (first --out / cosched_out_1 = local, then one per --remote-host in
-    order), so a failed fetch never shifts another source's output onto the wrong path.
-- In file mode, channel 1 is pushed locally via clearsched + mansched.
-- In file mode, each additional channel maps to the corresponding --remote-host (in order)
-    and is pushed over SSH. If more channels than --remote-host entries, the extra channels
-    are written locally but not pushed remotely.
-- In fetch mode, each successfully fetched channel is pushed back to the source it was
-    fetched from, so partial fetch failures do not remap remote channels onto the wrong
-    targets.
-- clearsched/mansched failures abort the run immediately so later channels are not
-    modified after a failed push step.
-- A channel whose schedule ends up empty is never pushed: clearsched and mansched
-    are skipped and that station keeps its existing schedule. Use --dry-run to write
-    the output files and print the clearsched/mansched plan without touching any
-    station. Stations are still checked, but a failed check only prints a warning.
-- Every station with passes to load, the local one included, is checked before any
-    schedule is changed: it must be reachable and have clearsched and mansched. If any
-    check fails, the run aborts without clearing any station. Stations whose channel has
-    no passes to load are not contacted at all.
-- Telemetry is mapped to chain numbers from each station's own system.config, read
-    during that check. If it is missing or has no usable entries, a warning is printed
-    and the built-in chain numbers are used.
-- Repeating a --remote-host is rejected, because its second load would clear its first.
-    Two different names for the same station are not detected.
-- Passes that could not be placed on any channel (past passes, passes blocked by the gap,
-    trim, minimum-duration and start-delay limits on all channels, or passes shorter than
-    10 seconds) are
-    written to /tmp/cosched_not_scheduled in the same
-  schedule file format.
-- A remote station is cleared and loaded in a single SSH session, so no second
-    connection can fail once the station has been cleared. The session stops before clearsched if the TeraScan
-    profile cannot be sourced, and stops at the first failing clearsched or mansched. If
-    the connection is lost or times out, the error says that the station's state is unknown.
-
-All subprocess calls (clearsched, mansched, listsched, remote SSH) use
---timeout-secs (default: 120), except a remote load: because clearsched and all of a
-host's mansched calls share one SSH session, it gets --timeout-secs twice plus
---remote-batch-secs-per-pass (default: 10) for each pass. SSH connection
-and keepalive behavior are configurable with --ssh-connect-timeout,
---ssh-keepalive-interval, and --ssh-keepalive-count-max. Remote commands source
-/opt/terascan/etc/tscan.bash_profile before executing.
-
-Compatible with Python 3.6+ (RHEL 7).
-
-RHEL 6 Python 3 installation notes:
-- Requires Software Collections (SCL) for Python 3.6+.
-yum install rh-python36
-scl enable rh-python36 bash
-
-Change shebang to: #!/usr/bin/env /opt/rh/rh-python36/root/usr/bin/python3
-
+Runs on Python 3.6+ (RHEL 7; see the docs for RHEL 6), as a single file with no other
+dependencies.
 """
 
 import argparse
@@ -159,14 +28,14 @@ from typing import Callable, List, Dict, Optional, Set, Tuple
 
 
 HEADER = "#  state  pri  satel    telem       date    day    time    durat  post_process"
-LISTSCHED = "/opt/terascan/bin/listsched"   # listsched binary path
-RESCHED = "/opt/terascan/bin/resched"       # resched binary path (fetch pre-step)
-CLEARSCHED = "/opt/terascan/bin/clearsched" # clearsched binary path
-MANSCHED = "/opt/terascan/bin/mansched"     # mansched binary path
+LISTSCHED = "/opt/terascan/bin/listsched"
+RESCHED = "/opt/terascan/bin/resched"
+CLEARSCHED = "/opt/terascan/bin/clearsched"
+MANSCHED = "/opt/terascan/bin/mansched"
 PROFILE = "/opt/terascan/etc/tscan.bash_profile"  # TeraScan environment for bash
+SYSTEM_CONFIG = "/opt/terascan/pass/config/system.config"  # a station's chain numbers
+SCHED_DIR = "/tmp"  # where fetched schedules are written
 SSH_FAILED = 255  # ssh's own exit status when the connection fails or is lost
-SCHED_DIR = "/tmp"                           # directory for fetched .sched files
-SYSTEM_CONFIG = "/opt/terascan/pass/config/system.config"  # TeraScan system config
 DEFAULT_CHAIN = 1
 
 _FALLBACK_CHAIN_MAP = {
@@ -311,21 +180,7 @@ def latest_start_within_delay(original_start: datetime, max_start_delay: int) ->
 
 
 def parse_schedule(path: str) -> List[Pass]:
-    """
-    Parse a schedule file into a list of Pass objects.
-
-    Reads the file at the given path line by line, ignoring blank lines and
-    comments. Each matching line is parsed using the schedule line regex to
-    extract fields such as index, state, priority, satellite, telemetry, date,
-    day-of-year, time, and duration. The function computes the start datetime
-    and duration in seconds, then constructs a Pass for each valid line.
-
-    Args:
-        path: Path to the schedule file.
-
-    Returns:
-        A list of Pass instances parsed from the file.
-    """
+    """Return the passes in a schedule file, warning about lines it cannot read."""
     passes = []  # type: List[Pass]
     skipped = 0
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -391,22 +246,7 @@ def dedupe_passes(passes: List[Pass]) -> List[Pass]:
 
 
 def format_output_line(idx: int, state: str, pri: int, sat: str, telem: str, dt: datetime, dur_s: int) -> str:
-    """
-    Format a single schedule entry as a fixed-width output line.
-
-    Args:
-        idx: The entry index for ordering.
-        state: The schedule state label.
-        pri: The priority value.
-        sat: The satellite identifier.
-        telem: The telemetry mode/identifier.
-        dt: The datetime of the scheduled start.
-        dur_s: The duration in seconds.
-
-    Returns:
-        A formatted string containing index, state, priority, satellite, telemetry,
-        date, day-of-year, time, and duration in mm:ss.
-    """
+    """Return one schedule entry in the column layout of HEADER."""
     date_str = dt.strftime("%Y/%m/%d")
     time_str = dt.strftime("%H:%M:%S")
     doy = dt.timetuple().tm_yday
@@ -598,38 +438,15 @@ def schedule_n_channels(
     min_duration_seconds: int = 180,
     station_passes: Optional[List[List[Pass]]] = None,
 ) -> Tuple[List[List[Pass]], List[Pass]]:
-    """Assign passes to N channels while enforcing gaps, start delays, and trim limits.
+    """Place passes on channels in priority order; return (placed passes per channel, unscheduled).
 
-    Passes are sorted by priority (lower number = higher priority) then start time so
-    that higher-priority passes claim channel slots first.  For each pass, every channel
-    is evaluated for appending and the one yielding the earliest adjusted start is chosen
-    (ties broken by longest adjusted duration, then lowest channel index).  When all
-    channels reject the append attempt, a secondary insertion pass tries to slot the pass
-    at any earlier position within each channel by trimming the preceding scheduled pass
-    and/or forward-shifting following scheduled passes, within their respective trim and
-    start-delay budgets.  Passes whose original start time is already in the past are
-    silently skipped.
+    Each pass is appended to the channel where it can start earliest, or inserted between
+    placed passes if no channel can append it. ChannelSchedule enforces the limits.
 
     Args:
-        passes: List of Pass objects to schedule.
-        n_channels: Number of output channels to fill.
-        gap_seconds: Minimum gap between consecutive passes on a channel.
-        max_trim_seconds: Maximum total trim allowed on a previous pass duration.
-        max_start_delay: Maximum delay allowed to push a pass start later.
-        channel_exclude_sats: Optional per-channel exclusion sets. If provided,
-            channel_exclude_sats[i] is a set of lowercase satellite names that
-            must not be assigned to channel i. A pass excluded from one channel
-            may still be placed on a channel where it is not excluded.
-        min_duration_seconds: Length below which no pass is trimmed. Passes requested
-            shorter than this are scheduled at full length.
-        station_passes: Optional passes on each channel's own station now, before
+        channel_exclude_sats: Lowercase satellite names that each channel must not get.
+        station_passes: The passes each channel's own station has now, before
             deduplication. A channel stays empty until the ones already running end.
-
-    Returns:
-        A tuple of (channels, unscheduled) where channels is a list of n_channels
-        lists each containing scheduled Pass objects with adjusted out_start and
-        out_dur_s fields, and unscheduled is a list of Pass objects that could not
-        be placed on any channel (including passes whose start time is in the past).
     """
     now = datetime.now()
     channels = [
@@ -644,10 +461,7 @@ def schedule_n_channels(
     ]
     unscheduled = []  # type: List[Pass]
 
-    # Process higher-priority passes first (lower pri number = higher priority);
-    # within the same priority level, preserve start-time order.
     for p in sorted(passes, key=lambda p: (p.pri, p.start)):
-        # Skip passes whose original start time is already in the past
         if p.start < now:
             unscheduled.append(p)
             continue
@@ -693,20 +507,7 @@ def _open_for_write(path: str):
 
 
 def write_schedule(path: str, passes: List[Pass]) -> None:
-    """Write a scheduling file to the given path.
-
-    Builds a list of output lines starting with the global header, then formats one
-    line per pass using `format_output_line`. For each pass, it uses `out_start`
-    and `out_dur_s` when available, otherwise falls back to `start` and `dur_s`.
-    The file is written as UTF-8 with a trailing newline.
-
-    Args:
-        path: Destination file path for the schedule output.
-        passes: Iterable of Pass objects to serialize.
-
-    Returns:
-        None
-    """
+    """Write passes to a schedule file, with their adjusted times if they have been placed."""
     lines = [HEADER, ""]  # type: List[str]
     for i, p in enumerate(passes, start=1):
         dt = p.out_start or p.start
@@ -1218,7 +1019,6 @@ def main(make_station=make_station):
     if args.fetch and args.inputs:
         ap.error("positional inputs are not accepted with --fetch (schedules are fetched automatically)")
 
-    # Parse --sat-priority SAT=PRIORITY entries
     sat_priority_map = {}  # type: Dict[str, int]
     for entry in args.sat_priorities:
         if "=" not in entry:
@@ -1324,7 +1124,6 @@ def main(make_station=make_station):
             file=sys.stderr,
         )
 
-    # Parse and merge all input schedules, then deduplicate
     station_passes = []  # type: List[List[Pass]]
     for path in input_paths:
         try:
@@ -1334,7 +1133,6 @@ def main(make_station=make_station):
             sys.exit(1)
     uniq = dedupe_passes([p for passes in station_passes for p in passes])
 
-    # Build per-channel satellite exclusion sets
     global_excl = {s.lower() for s in args.exclude_sats}
     local_excl = {s.lower() for s in args.local_exclude_sats}
     remote_excl = {s.lower() for s in args.remote_exclude_sats}
@@ -1349,7 +1147,6 @@ def main(make_station=make_station):
         for sat, pri in sorted(sat_priority_map.items()):
             print("Satellite priority override: {} -> {}".format(sat, pri))
 
-    # Schedule across N channels
     channels, unscheduled = schedule_n_channels(
         uniq,
         n_channels=n_channels,
@@ -1361,7 +1158,6 @@ def main(make_station=make_station):
         station_passes=station_passes,
     )
 
-    # Apply per-satellite priority overrides to all scheduled passes
     if sat_priority_map:
         for ch in channels:
             for p in ch:
@@ -1369,14 +1165,11 @@ def main(make_station=make_station):
                 if override is not None:
                     p.pri = override
 
-    # Resolve output paths (use supplied --out values, fall back to defaults).
-    # Both follow each channel's source slot (in fetch mode: local first, then
-    # --remote-host order), so a failed fetch never shifts another source's
-    # output onto the wrong path.
+    # Paths follow each channel's source slot, so a failed fetch never shifts another
+    # source's output onto the wrong path.
     default_paths = default_output_paths(input_paths[0], n_slots)
     out_paths = [args.outputs[s] if s < len(args.outputs) else default_paths[s] for s in channel_slots]
 
-    # Write output files
     for i, (ch, path) in enumerate(zip(channels, out_paths), start=1):
         try:
             write_schedule(path, ch)
@@ -1385,7 +1178,6 @@ def main(make_station=make_station):
             sys.exit(1)
         print(f"Wrote {len(ch)} passes to channel {i}: {path}")
 
-    # Write unscheduled passes
     not_sched_path = "/tmp/cosched_not_scheduled"
     try:
         write_schedule(not_sched_path, unscheduled)
@@ -1417,7 +1209,6 @@ def main(make_station=make_station):
             sys.exit(1)
         loads.append(load)
 
-    # Load each channel onto its station.
     for i, (station, ch, load) in enumerate(zip(channel_stations, channels, loads), start=1):
         if not ch:
             print("Channel {} has no passes; not pushing (station schedule left untouched).".format(i))
