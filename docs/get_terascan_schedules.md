@@ -16,7 +16,7 @@ Compatible with Python 3.6+ (RHEL 7).
 
 The local invocation runs `bash -c 'source /opt/terascan/etc/tscan.bash_profile; /opt/terascan/bin/listsched'` so that TeraScan environment variables are available. Because of the `;`, `listsched` still runs if sourcing the profile fails.
 
-The remote invocation sends `source /opt/terascan/etc/tscan.bash_profile && /opt/terascan/bin/listsched` over SSH. It runs in the remote user's login shell, not a `bash` wrapper, so that shell must support `source` (bash, zsh and tcsh all do). Because of the `&&`, `listsched` does not run there if sourcing fails.
+The remote invocation sends `bash -c 'source /opt/terascan/etc/tscan.bash_profile && /opt/terascan/bin/listsched'` over SSH, so it does not depend on the remote user's login shell. Because of the `&&`, `listsched` does not run there if sourcing fails.
 
 ## Usage
 
@@ -35,11 +35,13 @@ get_terascan_schedules.py [--remote <host>]
 ## Behavior
 
 1. Runs `listsched` locally (via `bash -c 'source …; listsched'`) and writes output to `/tmp/<local_hostname>.sched`.
-2. If `--remote` is given, runs `source … && listsched` on the remote host via SSH and writes output to `/tmp/<remote_hostname>.sched`. SSH uses key-based login with `BatchMode=yes` (no prompts) and `ConnectTimeout=30`.
+2. If `--remote` is given, runs `bash -c 'source … && listsched'` on the remote host via SSH and writes output to `/tmp/<remote_hostname>.sched`. SSH uses key-based login with `BatchMode=yes` (no prompts), `ConnectTimeout=30` and `LogLevel=ERROR`, so an error says why a connection failed.
 3. Prints the path of each written file to stdout.
 4. Exits with status `1` if any invocation fails; status `0` if all succeed.
 
-Each call times out after 120 seconds; the timeouts are fixed and have no command-line options. Unlike `cosched.py --fetch`, this script does not run `resched` first, and it does not treat a schedule with no pass entries as a failure.
+Neither call reads standard input, so the script can be used in a `while read` loop over hosts.
+
+Each call times out after 120 seconds, and everything it started locally is killed; the timeouts are fixed and have no command-line options. Unlike `cosched.py --fetch`, this script does not run `resched` first, and it does not treat a schedule with no pass entries as a failure.
 
 ## Output files
 

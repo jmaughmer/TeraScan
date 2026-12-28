@@ -14,10 +14,12 @@ Notes:
 import argparse
 import os
 import re
+import shlex
+import signal
 import socket
 import subprocess
 import sys
-from typing import Optional
+from typing import List, Optional
 
 
 LISTSCHED = "/opt/terascan/bin/listsched"
@@ -42,16 +44,41 @@ def sanitize_label(host: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", host)
 
 
+def run_captured(argv, timeout):
+    # type: (List[str], int) -> subprocess.CompletedProcess
+    """Run argv with no input and return the finished process with its output as text.
+
+    Raises subprocess.TimeoutExpired after timeout seconds, once argv and every process
+    it started are killed. subprocess.run() would kill only argv itself, and on Python 3.6
+    it then waits, with no limit, for the rest to finish. Bytes that are not UTF-8 are
+    kept as \\xNN instead of raising.
+    """
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,  # or ssh swallows the input of a calling "while read" loop
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="backslashreplace",
+        start_new_session=True,  # puts argv in a process group of its own
+    ) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except BaseException:  # Ctrl-C no longer reaches the group by itself
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def run_local() -> str:
     """Run listsched locally and return its stdout as text."""
     try:
-        proc = subprocess.run(
+        proc = run_captured(
             ["bash", "-c", "source /opt/terascan/etc/tscan.bash_profile; " + LISTSCHED],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
             timeout=TIMEOUT_SECS,
-            check=False,
         )
     except FileNotFoundError:
         raise RuntimeError("listsched not found at {}".format(LISTSCHED))
@@ -67,16 +94,14 @@ def run_remote(host: str) -> str:
     """Run listsched on a remote host via SSH and return stdout as text."""
     # Pass the entire remote command as a single string so the remote shell
     # receives it intact; splitting it into separate argv elements causes SSH
-    # to join them with spaces, which breaks shell parsing of the semicolon.
-    remote_cmd = "source /opt/terascan/etc/tscan.bash_profile && {}".format(LISTSCHED)
+    # to join them with spaces, which breaks shell parsing of the "&&".
+    # bash -c because the remote login shell may not support "source".
+    remote_cmd = "bash -c " + shlex.quote("source /opt/terascan/etc/tscan.bash_profile && " + LISTSCHED)
     try:
-        proc = subprocess.run(
-            ["ssh", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", host, remote_cmd],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
+        # LogLevel=ERROR rather than -q, which would also hide why a connection failed.
+        proc = run_captured(
+            ["ssh", "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", host, remote_cmd],
             timeout=TIMEOUT_SECS,
-            check=False,
         )
     except FileNotFoundError:
         raise RuntimeError("ssh not found on PATH")
