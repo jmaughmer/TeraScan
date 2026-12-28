@@ -76,7 +76,7 @@ Output paths in fetch mode follow the source each channel came from, not the cha
 
 ### Remote host targets
 
-`--remote-host` accepts any destination `ssh` accepts: `host`, `user@host`, or a `Host` alias from `~/.ssh/config`. `ssh` does not accept `host:port`; to use a non-default port, key or user, define a `Host` alias in `~/.ssh/config` and pass the alias. SSH runs with `BatchMode=yes`, so key-based login must already work without any prompt.
+`--remote-host` accepts any destination `ssh` accepts: `host`, `user@host`, or a `Host` alias from `~/.ssh/config`. `ssh` does not accept `host:port`; to use a non-default port, key or user, define a `Host` alias in `~/.ssh/config` and pass the alias. SSH runs with `BatchMode=yes`, so key-based login must already work without any prompt, and `LogLevel=ERROR`, so an error says why a connection failed.
 
 Give each station once. Repeating a `--remote-host` value is an argument error (exit `2`), because the second load would clear the first. `cosched.py` compares only the text, so it does not notice two different names for the same station.
 
@@ -133,7 +133,7 @@ Space-separated columns; lines beginning with `#` are headers or comments.
 | durat | Duration as `MM:SS` (1–3 minute digits are accepted, so passes of 100 minutes or more parse correctly) |
 | post_process | Ignored; not carried to output files or `mansched` |
 
-Lines that do not match this layout are skipped, and a single summary warning (`WARNING: skipped N unrecognized line(s) in <path>`) is printed to stderr so silent drops do not go unnoticed.
+Lines that do not match this layout, or that have an impossible date or time (such as `2026/02/30`), are skipped, and a single summary warning (`WARNING: skipped N unrecognized line(s) in <path>`) is printed to stderr so silent drops do not go unnoticed.
 
 Duplicate passes are identified by matching satellite and telemetry with start times within 30 seconds of each other. The pass with the earlier start time is kept; if start times are equal, the lower priority value (higher priority) wins.
 
@@ -141,7 +141,7 @@ Duplicate passes are identified by matching satellite and telemetry with start t
 
 Passes are assigned to channels using a **priority-first, earliest-start** greedy strategy:
 
-1. Passes whose original start time is in the past are skipped. "Now" is the host's local clock, so the host's time zone must match the time zone of the schedule times.
+1. Passes whose original start time is in the past are skipped. "Now" is the host's local clock, so the host's time zone must match the time zone of the schedule times. A skipped pass that is still running on a station keeps that station's channel empty until it ends and `--gap` has passed. It is not loaded again, so whether it carries on depends on what `clearsched` does to a running pass. A pass counts as running from the times in that channel's own input, whatever its state.
 2. Passes are sorted by priority (lower value = higher priority), then by start time within each priority level, so higher-priority passes claim channel slots first.
 3. For each pass, every eligible channel is evaluated for appending after its last scheduled pass:
    - If the required gap is already satisfied, the pass start is used as-is (ceiled to 10 s).
@@ -229,7 +229,7 @@ Each channel is written as a text file using the same column layout as the input
 
 After each run, passes that were not placed on any channel are written to `/tmp/cosched_not_scheduled` in the same format, replacing the previous run's file. A pass ends up in this file when:
 
-- Its original start time is already in the past, **or**
+- Its original start time is already in the past, even if it is still running, **or**
 - Every channel rejects both the append attempt and all insertion positions because the required start delay would exceed `--max-start-delay` and/or trimming on every channel would exceed `--max-trim` or go below `--min-duration`, **or**
 - It is shorter than 10 seconds, so its duration floors to zero.
 
@@ -340,7 +340,7 @@ Passes with zero remaining duration are omitted from the plan (they would not be
 
 ## Subprocess timeouts
 
-All calls to `listsched`, `clearsched`, `mansched`, and remote SSH commands (including each remote station check) use `--timeout-secs` (default: 120).
+All calls to `listsched`, `clearsched`, `mansched`, and remote SSH commands (including each remote station check) use `--timeout-secs` (default: 120). When a call times out, everything it started on this machine is killed.
 
 The one exception is loading a remote station. `clearsched` and every `mansched` call share one SSH session, so with a single 120-second budget a long schedule could time out after `clearsched` had already emptied that station. The timeout is therefore 2 × `--timeout-secs` (one for `clearsched`, one for the `mansched` calls) + `--remote-batch-secs-per-pass` × number of passes. With the defaults, a 30-pass load gets 2 × 120 + 10 × 30 = 540 seconds. Set `--remote-batch-secs-per-pass 0` for a fixed 2 × `--timeout-secs`.
 

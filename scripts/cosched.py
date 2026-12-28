@@ -29,6 +29,8 @@ Scheduling rules:
     exceeds any later pass's start-delay budget, the algorithm falls back to cascade-
     delaying all following passes without trimming the new pass.
 - Passes whose original start time is in the past (by the host's local clock) are skipped.
+- If one of them is still running, nothing is placed on its station's channel until it ends
+    and the gap has passed.
 - Assignment is greedy: passes are processed in priority order (lower number = higher
     priority), then by start time within each priority level. Each pass is placed on the
     channel that allows the earliest adjusted start via greedy append; ties resolved by
@@ -148,6 +150,7 @@ import copy
 import os
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -364,7 +367,11 @@ def parse_schedule(path: str) -> List[Pass]:
             doy = int(m.group("doy"))
             time_str = m.group("time")
             dur_str = m.group("dur")
-            start = datetime.strptime(f"{date_str} {time_str}", "%Y/%m/%d %H:%M:%S")
+            try:
+                start = datetime.strptime(f"{date_str} {time_str}", "%Y/%m/%d %H:%M:%S")
+            except ValueError:  # e.g. 2026/02/30
+                skipped += 1
+                continue
             dur_s = parse_duration_to_seconds(dur_str)
             passes.append(Pass(idx, state, pri, sat, telem, date_str, doy, time_str, dur_str, start, dur_s))
     if skipped:
@@ -477,8 +484,10 @@ class ChannelSchedule:
     find_append() and find_insertion() only look; place() makes the change.
     """
 
-    def __init__(self, gap_seconds: int, max_trim_seconds: int, max_start_delay: int, min_duration_seconds: int):
+    def __init__(self, gap_seconds, max_trim_seconds, max_start_delay, min_duration_seconds, busy_until=None):
+        # type: (int, int, int, int, Optional[datetime]) -> None
         self.passes = []  # type: List[Pass]
+        self._busy_until = busy_until  # end of the pass the station is already running, if any
         self._gap = timedelta(seconds=gap_seconds)
         self._max_trim = floor_to_10s_seconds(max_trim_seconds)
         self._max_start_delay = max_start_delay
@@ -541,6 +550,8 @@ class ChannelSchedule:
     def _earliest_start(self, p: Pass, position: int) -> Optional[datetime]:
         """Return p's earliest start after the pass before position, or None past the delay cap."""
         earliest = p.start
+        if self._busy_until is not None:
+            earliest = max(earliest, self._busy_until + self._gap)
         if position > 0:
             prev = self.passes[position - 1]
             earliest = max(earliest, prev.out_start + timedelta(seconds=prev.out_dur_s) + self._gap)
@@ -612,6 +623,12 @@ class ChannelSchedule:
         return adjustments
 
 
+def running_until(passes: List[Pass], now: datetime) -> Optional[datetime]:
+    """Return when the last of the passes under way at now ends, or None if there are none."""
+    ends = [p.start + timedelta(seconds=p.dur_s) for p in passes if p.start < now]
+    return max((end for end in ends if end > now), default=None)
+
+
 def schedule_n_channels(
     passes: List[Pass],
     n_channels: int,
@@ -620,6 +637,7 @@ def schedule_n_channels(
     max_start_delay: int = 180,
     channel_exclude_sats: Optional[List[set]] = None,
     min_duration_seconds: int = 180,
+    station_passes: Optional[List[List[Pass]]] = None,
 ) -> Tuple[List[List[Pass]], List[Pass]]:
     """Assign passes to N channels while enforcing gaps, start delays, and trim limits.
 
@@ -645,6 +663,8 @@ def schedule_n_channels(
             may still be placed on a channel where it is not excluded.
         min_duration_seconds: Length below which no pass is trimmed. Passes requested
             shorter than this are scheduled at full length.
+        station_passes: Optional passes on each channel's own station now, before
+            deduplication. A channel stays empty until the ones already running end.
 
     Returns:
         A tuple of (channels, unscheduled) where channels is a list of n_channels
@@ -652,12 +672,18 @@ def schedule_n_channels(
         out_dur_s fields, and unscheduled is a list of Pass objects that could not
         be placed on any channel (including passes whose start time is in the past).
     """
+    now = datetime.now()
     channels = [
-        ChannelSchedule(gap_seconds, max_trim_seconds, max_start_delay, min_duration_seconds)
-        for _ in range(n_channels)
+        ChannelSchedule(
+            gap_seconds,
+            max_trim_seconds,
+            max_start_delay,
+            min_duration_seconds,
+            running_until(station_passes[i], now) if station_passes else None,
+        )
+        for i in range(n_channels)
     ]
     unscheduled = []  # type: List[Pass]
-    now = datetime.now()
 
     # Process higher-priority passes first (lower pri number = higher priority);
     # within the same priority level, preserve start-time order.
@@ -751,19 +777,41 @@ class StationSettings:
         self.run_resched = run_resched  # run resched before listsched when fetching
 
 
+def run_captured(argv, timeout):
+    # type: (List[str], int) -> subprocess.CompletedProcess
+    """Run argv and return the finished process with its output as text.
+
+    Raises subprocess.TimeoutExpired after timeout seconds, once argv and every process
+    it started are killed. subprocess.run() would kill only argv itself, and on Python 3.6
+    it then waits, with no limit, for the rest to finish. Bytes that are not UTF-8 are
+    kept as \\xNN instead of raising.
+    """
+    with subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="backslashreplace",
+        start_new_session=True,  # puts argv in a process group of its own
+    ) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except BaseException:  # Ctrl-C no longer reaches the group by itself
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def _run_process(argv: List[str], timeout: int, what: str, where: str = ""):
     """Run argv and return the finished process, whatever its exit status.
 
     Raises RuntimeError, naming the step as what, if it cannot start or times out.
     """
     try:
-        return subprocess.run(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-            timeout=timeout,
-        )
+        return run_captured(argv, timeout=timeout)
     except FileNotFoundError:
         raise RuntimeError("{} not found on PATH".format(argv[0]))
     except subprocess.TimeoutExpired:
@@ -780,13 +828,19 @@ def _read_output(argv: List[str], timeout: int, what: str) -> str:
     return proc.stdout
 
 
+def _print_any(text: str) -> None:
+    """Print text, escaping what stdout cannot encode, so that output never stops a load."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(text.encode(encoding, "backslashreplace").decode(encoding))
+
+
 def _finish_step(proc, what: str, note: str = "") -> None:
     """Pass on the stdout of a command that changed a station; raise RuntimeError if it failed.
 
     note is added to the end of the error.
     """
     if proc.stdout:
-        print(proc.stdout.strip())
+        _print_any(proc.stdout.strip())
     if proc.returncode != 0:
         err = proc.stderr.strip() if proc.stderr else ""
         raise RuntimeError(
@@ -943,7 +997,7 @@ class LocalStation(Station):
         _finish_step(_run_process([CLEARSCHED], timeout, "Command", ": {}".format(CLEARSCHED)), "Command")
         print("Cleared terascan schedule")
         for command in commands:
-            print("Running:", " ".join(command))
+            _print_any("Running: " + " ".join(command))
             _finish_step(_run_process(command, timeout, "mansched"), "mansched")
 
 
@@ -1018,7 +1072,8 @@ class RemoteStation(Station):
         return [
             "ssh",
             "-n",
-            "-q",
+            "-o",
+            "LogLevel=ERROR",  # -q would also hide why a connection failed
             "-o",
             "BatchMode=yes",
             "-o",
@@ -1352,14 +1407,14 @@ def main(make_station=make_station):
         )
 
     # Parse and merge all input schedules, then deduplicate
-    all_passes = []  # type: List[Pass]
+    station_passes = []  # type: List[List[Pass]]
     for path in input_paths:
         try:
-            all_passes.extend(parse_schedule(path))
+            station_passes.append(parse_schedule(path))
         except OSError as exc:
             print("ERROR: cannot read input file {}: {}".format(path, exc), file=sys.stderr)
             sys.exit(1)
-    uniq = dedupe_passes(all_passes)
+    uniq = dedupe_passes([p for passes in station_passes for p in passes])
 
     # Build per-channel satellite exclusion sets
     global_excl = {s.lower() for s in args.exclude_sats}
@@ -1385,6 +1440,7 @@ def main(make_station=make_station):
         max_start_delay=args.max_start_delay,
         channel_exclude_sats=channel_exclude_sats,
         min_duration_seconds=args.min_duration,
+        station_passes=station_passes,
     )
 
     # Apply per-satellite priority overrides to all scheduled passes

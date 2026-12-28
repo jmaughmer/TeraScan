@@ -43,6 +43,9 @@ _Avoid_: scheduled pass
 A pass that no channel could take.
 _Avoid_: skipped pass, evicted pass
 
+**Running pass**:
+A pass already under way when passes are being placed. Its station's channel stays empty until it ends.
+
 **Append**:
 Placing a pass after a channel's last placed pass.
 
