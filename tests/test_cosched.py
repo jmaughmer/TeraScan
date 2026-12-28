@@ -64,20 +64,9 @@ def load_cosched_module():
 
 
 def make_pass(module, start, dur_s, idx, sat=None, telem="ahrpt", pri=1):
-    """Build a Pass instance with just the fields each test needs to vary."""
-    sat = sat or "sat-{}".format(idx)
+    """Build a Pass; its satellite is named after idx unless sat is given."""
     return module.Pass(
-        idx=idx,
-        state="sched",
-        pri=pri,
-        sat=sat,
-        telem=telem,
-        date_str=start.strftime("%Y/%m/%d"),
-        doy=start.timetuple().tm_yday,
-        time_str=start.strftime("%H:%M:%S"),
-        dur_str=module.seconds_to_mmss(dur_s),
-        start=start,
-        dur_s=dur_s,
+        state="sched", pri=pri, sat=sat or "sat-{}".format(idx), telem=telem, start=start, dur_s=dur_s
     )
 
 
@@ -949,7 +938,7 @@ class CoschedPlacementInvariantTests(unittest.TestCase):
 
             with self.subTest(seed=seed):
                 placed = [p for channel in channels for p in channel]
-                self.assertEqual(sorted(p.idx for p in placed + unscheduled), list(range(len(passes))))
+                self.assertEqual(sorted(p.sat for p in placed + unscheduled), sorted(p.sat for p in passes))
                 for channel in channels:
                     for prev, following in zip(channel, channel[1:]):
                         prev_end = prev.out_start + timedelta(seconds=prev.out_dur_s)
@@ -1060,18 +1049,15 @@ class CoschedPushAndIoTests(unittest.TestCase):
 
         clear_and_load.assert_not_called()
 
-    def test_write_raw_schedule_sanitizes_label_and_rejects_empty(self):
+    def test_fetched_schedule_stays_inside_the_schedule_directory(self):
         cosched = load_cosched_module()
+        for host, name in [("ops@host:2222", "remote_ops_host_2222.sched"), ("x/../../evil", "remote_x_.._.._evil.sched")]:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as tmpdir:
+                with patch.object(cosched, "SCHED_DIR", tmpdir):
+                    path = Path(cosched.write_raw_schedule(cosched.file_label("remote", host, set()), "payload"))
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch.object(cosched, "SCHED_DIR", tmpdir):
-                path = cosched.write_raw_schedule("ops@host:2222", "payload")
-
-            self.assertTrue(path.endswith("ops_host_2222.sched"))
-            self.assertEqual(Path(path).read_text(encoding="utf-8"), "payload")
-
-        with self.assertRaises(ValueError):
-            cosched.write_raw_schedule("", "payload")
+                self.assertEqual(path, Path(tmpdir) / name)
+                self.assertEqual(path.read_text(encoding="utf-8"), "payload")
 
     def test_remote_station_uses_its_own_chain_numbers(self):
         # Regression: remote mansched submissions used the local station's
@@ -1299,7 +1285,7 @@ class CoschedDedupeTests(unittest.TestCase):
         deduped = cosched.dedupe_passes([first, tied])
 
         self.assertEqual(len(deduped), 1)
-        self.assertEqual(deduped[0].idx, tied.idx)
+        self.assertIs(deduped[0], tied)
         self.assertEqual(deduped[0].dur_s, tied.dur_s)
         self.assertEqual(deduped[0].pri, tied.pri)
 

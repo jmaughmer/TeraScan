@@ -125,22 +125,15 @@ def _open_for_write(path: str):
     return open(path, "w", encoding="utf-8")
 
 
-def write_output(label: str, content: str) -> str:
-    """Write schedule content to a file under OUTPUT_DIR using a sanitized label.
+def write_output(host: str, content: str) -> str:
+    """Write a host's schedule to OUTPUT_DIR/<label>.sched and return the path.
 
-    The label is constrained to characters in [A-Za-z0-9_.-]; all other characters
-    are replaced with '_'. This prevents path traversal and other unsafe filenames
-    even if an unsanitized label is passed by callers.
-
-    Raises:
-        ValueError: If the sanitized label is empty.
-        RuntimeError: If the target path is an existing symlink.
+    Raises ValueError if the host leaves no label, or RuntimeError if the path is a symlink.
     """
-    # Sanitize label to ensure it cannot escape OUTPUT_DIR or create unexpected paths.
-    safe_label = re.sub(r"[^A-Za-z0-9_.-]", "_", label)
-    if not safe_label:
+    label = sanitize_label(host)
+    if not label:
         raise ValueError("label must contain at least one valid character")
-    path = os.path.join(OUTPUT_DIR, "{}.sched".format(safe_label))
+    path = os.path.join(OUTPUT_DIR, "{}.sched".format(label))
     with _open_for_write(path) as f:
         f.write(content)
     return path
@@ -158,10 +151,9 @@ def main(argv: Optional[list] = None) -> int:
     failures = 0
 
     # Local
-    local_host = socket.gethostname()
     try:
         out = run_local()
-        path = write_output(sanitize_label(local_host), out)
+        path = write_output(socket.gethostname(), out)
         print("Wrote local schedule to {}".format(path))
     except Exception as e:  # noqa: BLE001 (broad except acceptable for CLI reporting)
         failures += 1
@@ -171,7 +163,7 @@ def main(argv: Optional[list] = None) -> int:
     if args.remote:
         try:
             out = run_remote(args.remote)
-            path = write_output(sanitize_label(args.remote), out)
+            path = write_output(args.remote, out)
             print("Wrote remote schedule to {}".format(path))
         except Exception as e:  # noqa: BLE001
             failures += 1

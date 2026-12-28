@@ -218,49 +218,27 @@ def chain_map_from_config(text: str, station_name: str) -> Dict[str, int]:
 
 
 class Pass:
-    def __init__(
-        self,
-        idx,               # type: int
-        state,             # type: str
-        pri,               # type: int
-        sat,               # type: str
-        telem,             # type: str
-        date_str,          # type: str
-        doy,               # type: int
-        time_str,          # type: str
-        dur_str,           # type: str
-        start,             # type: datetime
-        dur_s,             # type: int
-        out_start=None,    # type: Optional[datetime]
-        out_dur_s=None,    # type: Optional[int]
-    ):
-        self.idx = idx
+    """One satellite pass as requested, plus its adjusted times once it is placed."""
+
+    def __init__(self, state: str, pri: int, sat: str, telem: str, start: datetime, dur_s: int):
         self.state = state
         self.pri = pri
         self.sat = sat
         self.telem = telem
-        self.date_str = date_str  # YYYY/MM/DD
-        self.doy = doy
-        self.time_str = time_str  # HH:MM:SS
-        self.dur_str = dur_str    # MM:SS
-
-        # Derived/parsed
-        self.start = start        # type: datetime
-        self.dur_s = dur_s        # type: int
-
-        # For output after scheduling
-        self.out_start = out_start      # type: Optional[datetime]
-        self.out_dur_s = out_dur_s      # type: Optional[int]
+        self.start = start
+        self.dur_s = dur_s
+        self.out_start = None  # type: Optional[datetime]
+        self.out_dur_s = None  # type: Optional[int]
 
 
 _LINE_RE = re.compile(
-    r"^\s*(?P<idx>\d+)\s+"
+    r"^\s*\d+\s+"
     r"(?P<state>\S+)\s+"
     r"(?P<pri>\d+)\s+"
     r"(?P<sat>\S+)\s+"
     r"(?P<telem>\S+)\s+"
     r"(?P<date>\d{4}/\d{2}/\d{2})\s+"
-    r"(?P<doy>\d{1,3})\s+"
+    r"\d{1,3}\s+"
     r"(?P<time>\d{2}:\d{2}:\d{2})\s+"
     r"(?P<dur>\d{1,3}:\d{2})"
 )
@@ -358,22 +336,13 @@ def parse_schedule(path: str) -> List[Pass]:
             if not m:
                 skipped += 1
                 continue
-            idx = int(m.group("idx"))
-            state = m.group("state")
-            pri = int(m.group("pri"))
-            sat = m.group("sat")
-            telem = m.group("telem")
-            date_str = m.group("date")
-            doy = int(m.group("doy"))
-            time_str = m.group("time")
-            dur_str = m.group("dur")
             try:
-                start = datetime.strptime(f"{date_str} {time_str}", "%Y/%m/%d %H:%M:%S")
+                start = datetime.strptime("{date} {time}".format(**m.groupdict()), "%Y/%m/%d %H:%M:%S")
             except ValueError:  # e.g. 2026/02/30
                 skipped += 1
                 continue
-            dur_s = parse_duration_to_seconds(dur_str)
-            passes.append(Pass(idx, state, pri, sat, telem, date_str, doy, time_str, dur_str, start, dur_s))
+            dur_s = parse_duration_to_seconds(m.group("dur"))
+            passes.append(Pass(m.group("state"), int(m.group("pri")), m.group("sat"), m.group("telem"), start, dur_s))
     if skipped:
         print("WARNING: skipped {} unrecognized line(s) in {}".format(skipped, path), file=sys.stderr)
     return passes
@@ -381,10 +350,7 @@ def parse_schedule(path: str) -> List[Pass]:
 
 def schedule_content_has_passes(content: str) -> bool:
     """Return True when raw schedule content contains at least one pass entry."""
-    for line in content.splitlines():
-        if _LINE_RE.search(line):
-            return True
-    return False
+    return any(_LINE_RE.search(line) for line in content.splitlines())
 
 
 def dedupe_passes(passes: List[Pass]) -> List[Pass]:
@@ -414,8 +380,7 @@ def dedupe_passes(passes: List[Pass]) -> List[Pass]:
                 # Duplicate: existing has the earlier start (sorted order);
                 # exact start-time ties are won by lower priority value.
                 if p.start == existing.start and p.pri < existing.pri:
-                    # Keep the full winning pass payload (duration, index, etc.),
-                    # not just the priority value.
+                    # Keep the whole winning pass, not just its priority.
                     result[i] = p
                 matched = True
                 break
@@ -453,20 +418,17 @@ def format_output_line(idx: int, state: str, pri: int, sat: str, telem: str, dt:
     )
 
 
+# (index, new start or None, new duration or None) for a placed pass that must change
+Adjustment = Tuple[int, Optional[datetime], Optional[int]]
+
+
 class Fit:
     """One way to fit a pass onto a ChannelSchedule, ready to hand to ChannelSchedule.place()."""
 
-    def __init__(
-        self,
-        position,     # type: int
-        start,        # type: datetime
-        dur_s,        # type: int
-        adjustments,  # type: List[Tuple[int, Optional[datetime], Optional[int]]]
-    ):
+    def __init__(self, position: int, start: datetime, dur_s: int, adjustments: List[Adjustment]):
         self.position = position
         self.start = start
         self.dur_s = dur_s
-        # (index, new start or None, new duration or None) for each placed pass that must change
         self.adjustments = adjustments
 
     @property
@@ -557,8 +519,7 @@ class ChannelSchedule:
             earliest = max(earliest, prev.out_start + timedelta(seconds=prev.out_dur_s) + self._gap)
         return ceil_start_within_delay(p.start, earliest, self._max_start_delay)
 
-    def _open_leading_gap(self, p, position):
-        # type: (Pass, int) -> Optional[Tuple[datetime, List[Tuple[int, Optional[datetime], Optional[int]]]]]
+    def _open_leading_gap(self, p: Pass, position: int) -> Optional[Tuple[datetime, List[Adjustment]]]:
         """Return (start for p, adjustments), trimming the pass before it only if delay is not enough."""
         start = self._earliest_start(p, position)
         if start is not None:
@@ -576,8 +537,7 @@ class ChannelSchedule:
             return None
         return start, [(position - 1, None, new_dur_s)]
 
-    def _open_trailing_gap(self, p, start, position):
-        # type: (Pass, datetime, int) -> Optional[Tuple[int, List[Tuple[int, Optional[datetime], Optional[int]]]]]
+    def _open_trailing_gap(self, p: Pass, start: datetime, position: int) -> Optional[Tuple[int, List[Adjustment]]]:
         """Return (duration for p, adjustments) that clear the pass at position.
 
         The following pass is delayed as far as its remaining delay budget allows and
@@ -604,14 +564,13 @@ class ChannelSchedule:
         delays = self._delay_from(position, clear_start)
         return None if delays is None else (dur_s, delays)
 
-    def _delay_from(self, position, earliest):
-        # type: (int, datetime) -> Optional[List[Tuple[int, Optional[datetime], Optional[int]]]]
+    def _delay_from(self, position: int, earliest: datetime) -> Optional[List[Adjustment]]:
         """Return the delays that let the pass at position start no sooner than earliest.
 
         Each delay cascades into the next pass until a gap absorbs it. Returns None if
         any pass would go over the start-delay cap.
         """
-        adjustments = []  # type: List[Tuple[int, Optional[datetime], Optional[int]]]
+        adjustments = []  # type: List[Adjustment]
         for index in range(position, len(self.passes)):
             placed = self.passes[index]
             if placed.out_start >= earliest:
@@ -1098,18 +1057,13 @@ def default_output_paths(input1: str, n: int) -> List[str]:
     return [os.path.join(base_dir, f"cosched_out_{i + 1}") for i in range(n)]
 
 
-def sanitize_label(label: str) -> str:
-    """Return a safe filename label derived from an identifier string.
+def file_label(kind: str, host: str, used_labels: Set[str]) -> str:
+    """Return a file name stem for a host's schedule and add it to used_labels.
 
-    Replaces any character outside [A-Za-z0-9_.-] with '_'. The full source
-    identifier is preserved as much as possible so labels from different
-    sources (for example ``user@host`` vs ``host:2222``) remain distinct.
+    Characters outside [A-Za-z0-9_.-] become '_', so a host cannot name a path outside
+    SCHED_DIR. A number is added if another host already has the same label.
     """
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", label)
-
-
-def ensure_unique_label(base_label: str, used_labels: Set[str]) -> str:
-    """Return a label unique within used_labels by appending a numeric suffix."""
+    base_label = "{}_{}".format(kind, re.sub(r"[^A-Za-z0-9_.-]", "_", host))
     candidate = base_label
     suffix = 2
     while candidate in used_labels:
@@ -1122,23 +1076,9 @@ def ensure_unique_label(base_label: str, used_labels: Set[str]) -> str:
 def write_raw_schedule(label: str, content: str) -> str:
     """Write raw listsched output to SCHED_DIR/<label>.sched and return the path.
 
-    The label is sanitized to [A-Za-z0-9_.-] to prevent path traversal even
-    when a pre-sanitized label is passed.
-
-    Args:
-        label: A hostname or other identifier used as the filename stem.
-        content: Raw text content to write (listsched stdout).
-
-    Returns:
-        Absolute path of the written file.
-
-    Raises:
-        ValueError: If the sanitized label is empty.
+    label must come from file_label(), which makes it safe to use in a path.
     """
-    safe_label = re.sub(r"[^A-Za-z0-9_.-]", "_", label)
-    if not safe_label:
-        raise ValueError("label must contain at least one valid character")
-    path = os.path.join(SCHED_DIR, "{}.sched".format(safe_label))
+    path = os.path.join(SCHED_DIR, "{}.sched".format(label))
     with _open_for_write(path) as f:
         f.write(content)
     return path
@@ -1328,54 +1268,34 @@ def main(make_station=make_station):
     # new files private to the running user even in world-writable /tmp.
     os.umask(0o077)
 
+    # The local station, then one per --remote-host in order.
+    hosts = [None] + args.remote_hosts  # type: List[Optional[str]]
     if args.fetch:
-        # Fetch mode: run listsched locally and on each remote host, write raw
-        # output to SCHED_DIR, then use those paths as inputs for scheduling.
         input_paths = []             # type: List[str]
         channel_stations = []        # type: List[Optional[Station]]
         channel_slots = []           # type: List[int]  # 0 = local, k = --remote-host #k
-        n_slots = 1 + len(args.remote_hosts)
+        n_slots = len(hosts)
         used_labels = set()          # type: Set[str]
         failures = 0
 
-        # Local
-        local_label = ensure_unique_label(
-            "local_{}".format(sanitize_label(socket.gethostname())),
-            used_labels,
-        )
-        station = make_station(None, settings)
-        try:
-            content = station.fetch()
-            if not schedule_content_has_passes(content):
-                raise RuntimeError("local schedule fetch returned no pass entries")
-            path = write_raw_schedule(local_label, content)
-            print(f"Fetched local schedule to {path}")
-            input_paths.append(path)
-            channel_stations.append(station)
-            channel_slots.append(0)
-        except Exception as e:
-            print(f"ERROR fetching local schedule: {e}", file=sys.stderr)
-            failures += 1
-
-        # Remotes
-        for slot, host in enumerate(args.remote_hosts, start=1):
-            label = ensure_unique_label(
-                "remote_{}".format(sanitize_label(host)),
-                used_labels,
-            )
+        for slot, host in enumerate(hosts):
+            kind = "local" if host is None else "remote"
+            label = file_label(kind, host or socket.gethostname(), used_labels)
             station = make_station(host, settings)
             try:
                 content = station.fetch()
                 if not schedule_content_has_passes(content):
-                    raise RuntimeError("remote schedule fetch returned no pass entries")
+                    raise RuntimeError("{} schedule fetch returned no pass entries".format(kind))
                 path = write_raw_schedule(label, content)
-                print(f"Fetched remote schedule from {host} to {path}")
-                input_paths.append(path)
-                channel_stations.append(station)
-                channel_slots.append(slot)
             except Exception as e:
-                print(f"ERROR fetching schedule from {host}: {e}", file=sys.stderr)
+                source = "local schedule" if host is None else "schedule from {}".format(host)
+                print("ERROR fetching {}: {}".format(source, e), file=sys.stderr)
                 failures += 1
+                continue
+            print("Fetched {} schedule{} to {}".format(kind, " from {}".format(host) if host else "", path))
+            input_paths.append(path)
+            channel_stations.append(station)
+            channel_slots.append(slot)
 
         if not input_paths:
             print("ERROR: no schedules could be fetched; aborting.", file=sys.stderr)
@@ -1387,9 +1307,7 @@ def main(make_station=make_station):
         if not args.inputs:
             ap.error("at least one input file is required (or use --fetch to retrieve schedules automatically)")
         input_paths = args.inputs
-        # Channel 1 is the local station, then one per --remote-host in order. Channels
-        # beyond that have no station and are only written to their output file.
-        hosts = [None] + args.remote_hosts  # type: List[Optional[str]]
+        # Channels beyond the last host have no station and are only written to their output file.
         channel_stations = [
             make_station(hosts[i], settings) if i < len(hosts) else None for i in range(len(input_paths))
         ]
