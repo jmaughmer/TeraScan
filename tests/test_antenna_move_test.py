@@ -32,7 +32,7 @@ AC_STUB = """#!/bin/sh
 case "$2" in
   P) echo "${STUB_POSITION:-Az: 3.50 El: 3.50}" ;;
   %) echo "Reply:L87" ;;
-  A*|E*) exit "${STUB_MOVE_EXIT:-0}" ;;
+  A*|E*) echo "$2" >> "$HOME/moves"; exit "${STUB_MOVE_EXIT:-0}" ;;
   *) exit 0 ;;
 esac
 """
@@ -40,7 +40,7 @@ esac
 # Minimal bc: evaluates the "(<val>*10)/1" expressions to_tenths produces,
 # truncating toward zero like scale=0 bc does.
 BC_STUB = """#!/bin/sh
-sed -e 's|.*(\\([0-9.]*\\)\\*10)/1|\\1|' | awk '{ printf "%d\\n", $1 * 10 }'
+sed -e 's|.*(\\([-0-9.]*\\)\\*10)/1|\\1|' | awk '{ printf "%d\\n", $1 * 10 }'
 """
 
 
@@ -205,11 +205,12 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         self.assertEqual(rows[0].count(","), 5)
 
     def test_default_tolerance_is_below_the_stub_offset(self):
-        # Pins DEFAULT_TOLERANCE: the default stub sits 35 tenths off target,
-        # so widening the default to >= 35 would make this settle (rc 0)
-        # instead of timing out. Pairs with test_tolerance_allows_wider_settling.
+        # Pins the largest default tolerance, which needs a step above 20: the default
+        # stub sits 35 tenths off target, so widening the default to >= 35 would make
+        # this settle (rc 0) instead of timing out. Pairs with
+        # test_tolerance_allows_wider_settling.
         proc, log_text, csv_text = self.run_script(
-            "--az-start", "0", "--az-end", "10", "--az-step", "10", "--el-start", "0", "--el-end", "0"
+            "--az-start", "0", "--az-end", "100", "--az-step", "100", "--el-start", "0", "--el-end", "0"
         )
 
         self.assertEqual(proc.returncode, 1, msg=log_text)
@@ -332,7 +333,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         proc, log_text, csv_text = self.run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10",
             "--el-start", "0", "--el-end", "0",
-            position="Az: 0.00 El: 0.00", move_exit=3,
+            "--tolerance", "20", position="Az: 0.00 El: 0.00", move_exit=3,
         )
 
         self.assertEqual(proc.returncode, 0, msg=log_text)
@@ -340,6 +341,131 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         self.assertIn("initial elevation positioning failed", log_text)
         self.assertEqual(log_text.count("azimuth movement command failed"), 2)
         self.assertEqual(len(csv_text.splitlines()), 3)
+
+
+    def test_antenna_that_never_moves_does_not_pass_with_default_options(self):
+        # Regression: the default tolerance (2 degrees) was wider than the default step
+        # (1 degree), so a stuck antenna still produced good-looking rows.
+        cases = [
+            ["--az-end", "30"],
+            ["--az-end", "30", "--az-step", "30", "--el-end", "10", "--el-step", "10"],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                proc, log_text, csv_text = self.run_script(*args, position="Az: 0.0 El: 0.0")
+
+                self.assertEqual(proc.returncode, 1, msg=log_text)
+                self.assertIn("tolerance: 9 tenths" if len(args) == 2 else "tolerance:", proc.stderr)
+                self.assertIn("Tolerance = 9", log_text)
+                self.assertEqual(len(csv_text.splitlines()), 2)
+
+    def test_tolerance_as_large_as_the_step_warns(self):
+        _, log_text, _ = self.run_script("--az-end", "10", "--tolerance", "10", position="Az: 0.0 El: 0.0")
+
+        self.assertIn("WARNING: the tolerance is not smaller than the step", log_text)
+
+    def test_readings_just_below_zero_settle(self):
+        # Regression: a minus sign made the reading unparseable, so the run timed out.
+        proc, log_text, csv_text = self.run_script(
+            "--az-end", "10", "--tolerance", "20", position="Az: -0.1 El: -0.2"
+        )
+
+        self.assertEqual(proc.returncode, 0, msg=log_text)
+        self.assertTrue(csv_text.splitlines()[1].endswith(",0,0,-1,-2,87"), msg=csv_text)
+        self.assertIn("Differences - Az: 1 tenths, El: 2 tenths", log_text)
+
+    def test_negative_azimuth_is_compared_around_the_circle(self):
+        # -180 is 180 degrees, 90 away from 270. Without normalizing, the wrap-around
+        # difference is negative and passes any tolerance.
+        proc, _, csv_text = self.run_script("--az-start", "2700", "--az-end", "2710", position="Az: -180.0 El: 0.0")
+
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Az diff: 900 tenths", proc.stderr)
+        self.assertEqual(len(csv_text.splitlines()), 1)
+
+    def test_negative_reading_far_from_the_target_does_not_settle(self):
+        proc, _, csv_text = self.run_script("--az-end", "10", position="Az: -0.1 El: -45.0")
+
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("El diff: 450 tenths", proc.stderr)
+        self.assertEqual(len(csv_text.splitlines()), 1)
+
+
+@unittest.skipIf(BASH is None, "bash is not available")
+class AntennaMoveTestOutputTests(unittest.TestCase):
+    """Where the CSV and the terminal messages end up."""
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.dir = Path(tmpdir.name)
+        self.home = self.dir / "home"
+        stub_bin = self.dir / "bin"
+        self.home.mkdir()
+        stub_bin.mkdir()
+        for name, text in [("ac", AC_STUB), ("bc", BC_STUB), ("setqdc", "#!/bin/sh\nexit 0\n")]:
+            (stub_bin / name).write_text(text)
+            (stub_bin / name).chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.home), STUB_POSITION="Az: 0.0 El: 0.0")
+        self.env["PATH"] = str(stub_bin) + os.pathsep + self.env.get("PATH", "")
+
+    def command(self, csv):
+        return [BASH, str(SCRIPT_PATH), "--az-end", "10", "--tolerance", "20", "--csv-output", str(csv)]
+
+    def log_text(self):
+        return next((self.home / "logs").glob("*.log")).read_text()
+
+    def test_unwritable_csv_path_stops_the_run_before_anything_moves(self):
+        # Regression: the CSV was opened after the first move commands, and the error
+        # reached only the log.
+        proc = subprocess.run(
+            self.command(self.dir / "missing" / "out.csv"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            env=self.env,
+            timeout=60,
+        )
+
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("ERROR: cannot write CSV output file", proc.stderr)
+        self.assertFalse((self.home / "moves").exists())
+
+    def test_output_redirected_to_a_file_is_complete(self):
+        # Regression: each message reopened the file and emptied it, so only the last was left.
+        out = self.dir / "out.txt"
+        with out.open("w") as f:
+            subprocess.run(
+                self.command(self.dir / "out.csv"), stdout=f, stderr=subprocess.STDOUT, env=self.env, timeout=60, check=True
+            )
+
+        lines = out.read_text().splitlines()
+        self.assertIn("Logging to", lines[0])
+        self.assertIn("Antenna movement test complete", lines[-1])
+        self.assertEqual(lines, self.log_text().splitlines())
+
+    def test_error_does_not_overwrite_output_redirected_to_a_file(self):
+        out = self.dir / "out.txt"
+        with out.open("w") as f:
+            subprocess.run(
+                self.command(self.dir / "missing" / "out.csv"), stdout=f, stderr=subprocess.STDOUT, env=self.env, timeout=60
+            )
+
+        lines = out.read_text().splitlines()
+        self.assertIn("Logging to", lines[0])
+        self.assertIn("ERROR: cannot write CSV output file", lines[-1])
+
+    def test_closed_terminal_does_not_stop_the_sweep_or_the_log(self):
+        proc = subprocess.run(
+            [BASH, "-c", 'set -o pipefail; "$@" | true', "sh"] + self.command(self.dir / "out.csv"),
+            stderr=subprocess.PIPE,
+            env=self.env,
+            timeout=60,
+        )
+
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("Antenna movement test complete", self.log_text())
+        self.assertEqual(len((self.dir / "out.csv").read_text().splitlines()), 3)
 
 
 class RepositoryHygieneTests(unittest.TestCase):

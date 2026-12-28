@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
@@ -139,10 +140,11 @@ def make_stations(cosched, *hosts, **options):
     }
 
 
-def run_with_stations(cosched, argv, stations, channels):
+def run_with_stations(cosched, argv, stations, channels, parsed=None):
     """Run main() on in-memory stations with a fixed scheduler result.
 
-    channels lists the satellites placed on each channel. Returns the exit code, output,
+    channels lists the satellites placed on each channel; parsed, if given, the passes read
+    from each input. Returns the exit code, output,
     station settings, scheduler arguments, output files (path -> satellites) and fetched
     file labels.
     """
@@ -167,7 +169,7 @@ def run_with_stations(cosched, argv, stations, channels):
     out, err = io.StringIO(), io.StringIO()
     with ExitStack() as stack:
         stack.enter_context(patch.object(sys, "argv", ["cosched.py"] + argv))
-        stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
+        stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[], side_effect=parsed)))
         stack.enter_context(patch.object(cosched, "schedule_n_channels", result.scheduler))
         stack.enter_context(patch.object(cosched, "write_schedule", write_schedule))
         stack.enter_context(patch.object(cosched, "write_raw_schedule", write_raw_schedule))
@@ -424,7 +426,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(cosched.os.path, "isfile", Mock(return_value=True)))
             stack.enter_context(patch.object(cosched.os, "access", Mock(return_value=True)))
-            stack.enter_context(patch.object(cosched.subprocess, "run", run_mock))
+            stack.enter_context(patch.object(cosched, "run_captured", run_mock))
 
             content = cosched.LocalStation(cosched.StationSettings()).fetch()
 
@@ -437,7 +439,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(cosched.os.path, "isfile", Mock(return_value=False)))
-            run_mock = stack.enter_context(patch.object(cosched.subprocess, "run", Mock()))
+            run_mock = stack.enter_context(patch.object(cosched, "run_captured", Mock()))
 
             with self.assertRaises(RuntimeError) as exc:
                 cosched.LocalStation(cosched.StationSettings()).fetch()
@@ -452,7 +454,7 @@ class CoschedMainRoutingTests(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(sys, "argv", ["cosched.py", "--fetch", "--no-resched"]))
-            stack.enter_context(patch.object(cosched.subprocess, "run", run_mock))
+            stack.enter_context(patch.object(cosched, "run_captured", run_mock))
             stack.enter_context(patch.object(cosched, "write_raw_schedule", Mock(return_value="/tmp/local.sched")))
             stack.enter_context(patch.object(cosched, "parse_schedule", Mock(return_value=[])))
             stack.enter_context(patch.object(cosched, "schedule_n_channels", Mock(return_value=([[]], []))))
@@ -542,6 +544,25 @@ class CoschedMainRoutingTests(unittest.TestCase):
                     result.err,
                 )
                 self.assertTrue(all(station.untouched for station in stations.values()))
+
+    def test_scheduler_gets_each_stations_own_passes(self):
+        # Deduplication keeps one copy of a pass that two stations have, but a running pass
+        # must keep both of their channels empty.
+        cosched = load_cosched_module()
+        shared = [make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 600, n, sat="shared") for n in (1, 2)]
+        remote_only = make_pass(cosched, datetime(2099, 1, 1, 14, 0, 0), 600, 3)
+
+        result = run_with_stations(
+            cosched,
+            ["--fetch", "--remote-host", "remote_a"],
+            make_stations(cosched, "remote_a"),
+            channels=[["shared"], []],
+            parsed=[[shared[0]], [shared[1], remote_only]],
+        )
+
+        args, kwargs = result.scheduler.call_args
+        self.assertEqual(len(args[0]), 2)
+        self.assertEqual(kwargs["station_passes"], [[shared[0]], [shared[1], remote_only]])
 
     def test_repeated_remote_host_is_rejected(self):
         # Regression: both channels were loaded onto the same station, the second one
@@ -707,6 +728,37 @@ class CoschedDelayRoundingTests(unittest.TestCase):
         self.assertEqual([p.sat for p in channels[0]], ["short"])
         self.assertEqual(channels[0][0].out_dur_s, 150)
         self.assertEqual([p.sat for p in unscheduled], ["blocked"])
+
+    def test_channel_stays_empty_until_its_running_pass_ends(self):
+        # Regression: a pass already under way was dropped as "past", so its time looked
+        # free and the next pass was placed on top of it.
+        cosched = load_cosched_module()
+        now = datetime.now().replace(microsecond=0)
+        running = make_pass(cosched, now - timedelta(minutes=5), 900, 1, sat="running")
+        soon = make_pass(cosched, now + timedelta(minutes=5), 600, 2, sat="soon")
+        later = make_pass(cosched, now + timedelta(minutes=12), 600, 3, sat="later")
+        busy_until = running.start + timedelta(seconds=900)
+
+        channels, unscheduled = cosched.schedule_n_channels(
+            [running, soon, later], 1, station_passes=[[running, soon, later]]
+        )
+
+        self.assertEqual([p.sat for p in channels[0]], ["later"])
+        self.assertGreaterEqual(channels[0][0].out_start, busy_until + timedelta(seconds=190))
+        self.assertEqual([p.sat for p in unscheduled], ["running", "soon"])
+
+    def test_running_pass_blocks_only_its_own_station(self):
+        cosched = load_cosched_module()
+        now = datetime.now().replace(microsecond=0)
+        running = make_pass(cosched, now - timedelta(minutes=5), 900, 1, sat="running")
+        finished = make_pass(cosched, now - timedelta(minutes=30), 600, 2, sat="finished")
+        soon = make_pass(cosched, now + timedelta(minutes=5), 600, 3, sat="soon")
+
+        channels, _ = cosched.schedule_n_channels(
+            [running, finished, soon], 2, station_passes=[[running, soon], [finished]]
+        )
+
+        self.assertEqual([[p.sat for p in channel] for channel in channels], [[], ["soon"]])
 
     def test_excluded_pass_on_all_channels_is_unscheduled(self):
         cosched = load_cosched_module()
@@ -921,7 +973,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
         run_mock = Mock(return_value=Mock(returncode=returncode, stdout=stdout, stderr=stderr))
         station = cosched.RemoteStation("remote-a", settings or cosched.StationSettings())
         err = io.StringIO()
-        with patch.object(cosched.subprocess, "run", run_mock), redirect_stderr(err):
+        with patch.object(cosched, "run_captured", run_mock), redirect_stderr(err):
             return station.prepare(passes), run_mock, err.getvalue()
 
     def prepare_local(self, cosched, passes, config=None, missing=()):
@@ -938,7 +990,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
             with ExitStack() as stack:
                 stack.enter_context(patch.object(cosched, "SYSTEM_CONFIG", str(path)))
                 stack.enter_context(patch.object(cosched, "_is_executable", lambda binary: binary not in missing))
-                run_mock = stack.enter_context(patch.object(cosched.subprocess, "run", Mock()))
+                run_mock = stack.enter_context(patch.object(cosched, "run_captured", Mock()))
                 stack.enter_context(redirect_stderr(err))
                 load = cosched.LocalStation(cosched.StationSettings()).prepare(passes)
         run_mock.assert_not_called()
@@ -953,7 +1005,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
         load, _ = self.prepare_local(cosched, passes)
 
-        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+        with patch.object(cosched, "run_captured", run_mock), redirect_stdout(io.StringIO()):
             load.run()
 
         self.assertEqual([c[0][0] for c in run_mock.call_args_list], [[cosched.CLEARSCHED]] + load.commands)
@@ -971,7 +1023,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
                 run_mock = Mock()
 
                 self.assertIn("not found or not executable: " + binary, load.problem)
-                with patch.object(cosched.subprocess, "run", run_mock):
+                with patch.object(cosched, "run_captured", run_mock):
                     with self.assertRaises(RuntimeError):
                         load.run()
                 run_mock.assert_not_called()
@@ -1069,7 +1121,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
         load, _, _ = self.prepare_remote(cosched, [scheduled], stdout="[7]\ntelemetry.name = ahrpt\n")
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
 
-        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+        with patch.object(cosched, "run_captured", run_mock), redirect_stdout(io.StringIO()):
             load.run()
 
         self.assertIn("chain=7", load.commands[0])
@@ -1085,7 +1137,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
                 load, _, _ = self.prepare_remote(cosched, [scheduled])
                 run_mock = Mock(return_value=Mock(returncode=returncode, stdout="", stderr=stderr))
 
-                with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+                with patch.object(cosched, "run_captured", run_mock), redirect_stdout(io.StringIO()):
                     with self.assertRaises(RuntimeError) as exc:
                         load.run()
 
@@ -1123,6 +1175,17 @@ class CoschedPushAndIoTests(unittest.TestCase):
         self.assertIn("chain={}".format(cosched.DEFAULT_CHAIN), commands[0])
         self.assertIn("no chain mapping for telemetry 'mystery'", err.getvalue())
 
+    def test_ssh_reports_why_a_connection_failed(self):
+        # Regression: ssh -q hid the reason, so the error ended in nothing.
+        cosched = load_cosched_module()
+        scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1)
+
+        _, run_mock, _ = self.prepare_remote(cosched, [scheduled])
+
+        argv = run_mock.call_args[0][0]
+        self.assertNotIn("-q", argv)
+        self.assertIn("LogLevel=ERROR", argv)
+
     def test_remote_load_timeout_scales_with_pass_count(self):
         # Regression: the whole remote batch shared one --timeout-secs budget, so a
         # long schedule could time out after clearsched had already emptied the host.
@@ -1135,7 +1198,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
         load, _, _ = self.prepare_remote(cosched, passes, settings=settings)
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
 
-        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+        with patch.object(cosched, "run_captured", run_mock), redirect_stdout(io.StringIO()):
             load.run()
 
         self.assertEqual(run_mock.call_args[1]["timeout"], 2 * 100 + 3 * 7)
@@ -1146,7 +1209,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
         load, _, _ = self.prepare_remote(cosched, [scheduled])
         run_mock = Mock(side_effect=subprocess.TimeoutExpired(cmd="ssh", timeout=250))
 
-        with patch.object(cosched.subprocess, "run", run_mock), redirect_stdout(io.StringIO()):
+        with patch.object(cosched, "run_captured", run_mock), redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError) as exc:
                 load.run()
 
@@ -1169,6 +1232,38 @@ class CoschedPushAndIoTests(unittest.TestCase):
                         cosched, ["input1.sched"] + argv, make_stations(cosched), channels=[[]]
                     )
                     self.assertEqual(getattr(result.settings, field), expected)
+
+
+class CoschedRunCapturedTests(unittest.TestCase):
+    """Run real processes, because the faked ones cannot show decoding or kill problems."""
+
+    def test_output_that_is_not_utf8_does_not_stop_a_load(self):
+        # Regression: one such byte raised after clearsched had emptied the station.
+        cosched = load_cosched_module()
+        code = "import sys; sys.stdout.buffer.write(b'45' + bytes([0xb0]) + b' ' + bytes([0xc2, 0xb0]))"
+        screen = io.TextIOWrapper(io.BytesIO(), encoding="ascii")  # as in cron, with LANG=C
+
+        proc = cosched.run_captured([sys.executable, "-c", code], timeout=30)
+        with redirect_stdout(screen):
+            cosched._finish_step(proc, "mansched")
+        screen.flush()
+
+        self.assertEqual(proc.stdout, "45\\xb0 \u00b0")
+        self.assertEqual(screen.buffer.getvalue().split(b"\n")[0].strip(), b"45\\xb0 \\xb0")
+
+    @unittest.skipUnless(BASH and hasattr(os, "killpg"), "needs bash and POSIX process groups")
+    def test_timeout_kills_everything_the_command_started(self):
+        # Regression: only bash was killed. resched kept running, and Python 3.6 waited for it.
+        cosched = load_cosched_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            finished = Path(tmpdir) / "finished"
+            script = "(sleep 3; touch {0}) && echo done".format(shlex.quote(str(finished)))
+            started = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                cosched.run_captured([BASH, "-c", script], timeout=1)
+            self.assertLess(time.monotonic() - started, 2.5)
+            time.sleep(3)
+            self.assertFalse(finished.exists())
 
 
 class CoschedDedupeTests(unittest.TestCase):
@@ -1227,7 +1322,7 @@ class CoschedRemoteLoadScriptTests(unittest.TestCase):
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
         station = cosched.RemoteStation("remote-a", cosched.StationSettings())
         with ExitStack() as stack:
-            stack.enter_context(patch.object(cosched.subprocess, "run", run_mock))
+            stack.enter_context(patch.object(cosched, "run_captured", run_mock))
             stack.enter_context(redirect_stdout(io.StringIO()))
             stack.enter_context(redirect_stderr(io.StringIO()))
             station.prepare(passes).run()
@@ -1299,7 +1394,7 @@ class CoschedRemoteCheckScriptTests(unittest.TestCase):
         """Run the check script where only the given binaries exist; return the process."""
         cosched = load_cosched_module()
         run_mock = Mock(return_value=Mock(returncode=0, stdout="", stderr=""))
-        with patch.object(cosched.subprocess, "run", run_mock), redirect_stderr(io.StringIO()):
+        with patch.object(cosched, "run_captured", run_mock), redirect_stderr(io.StringIO()):
             cosched.RemoteStation("remote-a", cosched.StationSettings()).prepare([])
         script = shlex.split(run_mock.call_args[0][0][-1])[-1]  # bash -c <script>
 
@@ -1353,6 +1448,22 @@ class CoschedCliGuardTests(unittest.TestCase):
             passes = cosched.parse_schedule(str(path))
         self.assertEqual(len(passes), 1)
         self.assertEqual(passes[0].dur_s, 6000)
+
+    def test_impossible_dates_are_skipped_and_reported(self):
+        # Regression: a line such as 02/30 ended the run with a traceback.
+        cosched = load_cosched_module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "in.sched"
+            path.write_text(
+                SCHEDULE_WITH_PASS + " 2  sched   3  metop-3   ahrpt    2026/02/30 061  19:08:50  12:50\n",
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                passes = cosched.parse_schedule(str(path))
+
+        self.assertEqual([p.start for p in passes], [datetime(2026, 4, 17, 19, 8, 50)])
+        self.assertIn("skipped 1 unrecognized line(s)", err.getvalue())
 
     def test_unrecognized_lines_are_reported(self):
         cosched = load_cosched_module()
