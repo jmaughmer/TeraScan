@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -44,62 +45,115 @@ sed -e 's|.*(\\([-0-9.]*\\)\\*10)/1|\\1|' | awk '{ printf "%d\\n", $1 * 10 }'
 """
 
 
+def install_stubs(directory):
+    """Create a home and stub ac, bc and setqdc in directory; return the environment to use them."""
+    home, stub_bin = directory / "home", directory / "bin"
+    home.mkdir()
+    stub_bin.mkdir()
+    for name, text in [("ac", AC_STUB), ("bc", BC_STUB), ("setqdc", "#!/bin/sh\nexit 0\n")]:
+        (stub_bin / name).write_text(text)
+        (stub_bin / name).chmod(0o755)
+    return dict(os.environ, HOME=str(home), PATH=str(stub_bin) + os.pathsep + os.environ.get("PATH", ""))
+
+
+def run_script(*args, position=None, move_exit=None):
+    """Run the script with stub commands and a 1-second position timeout.
+
+    Returns (process, log text, csv text or None when the file was not created).
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        env = install_stubs(Path(tmpdir))
+        if position is not None:
+            env["STUB_POSITION"] = position
+        if move_exit is not None:
+            env["STUB_MOVE_EXIT"] = str(move_exit)
+        csv = Path(tmpdir) / "out.csv"
+        proc = subprocess.run(
+            [BASH, str(SCRIPT_PATH), "--csv-output", str(csv), "--position-timeout", "1"] + list(args),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            env=env,
+            timeout=60,
+        )
+        logs = list((Path(env["HOME"]) / "logs").glob("*.log"))
+        log_text = logs[0].read_text() if logs else ""
+        csv_text = csv.read_text() if csv.exists() else None
+    return proc, log_text, csv_text
+
+
+def recorded(name):
+    return lambda self, *args: self.calls.append((name, args))
+
+
+class EventRecorder(unittest.TestResult):
+    """Keeps the calls a test makes on its result, to be repeated on the real one."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    startTest = recorded("startTest")
+    stopTest = recorded("stopTest")
+    addSuccess = recorded("addSuccess")
+    addError = recorded("addError")
+    addFailure = recorded("addFailure")
+    addSkip = recorded("addSkip")
+    addExpectedFailure = recorded("addExpectedFailure")
+    addUnexpectedSuccess = recorded("addUnexpectedSuccess")
+    addSubTest = recorded("addSubTest")
+    addDuration = recorded("addDuration")
+
+
+def run_and_record(test):
+    events = EventRecorder()
+    test.run(events)
+    return events.calls
+
+
+class ParallelSuite(unittest.TestSuite):
+    """Runs its tests in threads, then reports them in order as if they had run one by one.
+
+    These tests spend nearly all their time in the script's own one-second waits.
+    """
+
+    def run(self, result, debug=False):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for calls in pool.map(run_and_record, list(self)):
+                if result.shouldStop:
+                    break
+                for name, args in calls:
+                    if hasattr(result, name):  # addDuration is new in Python 3.12
+                        getattr(result, name)(*args)
+        return result
+
+
+def load_tests(loader, suite, pattern):
+    """Called by unittest when it loads this module."""
+    return ParallelSuite(test for tests in suite for test in tests)
+
+
 @unittest.skipIf(BASH is None, "bash is not available")
 class AntennaMoveTestErrorOutputTests(unittest.TestCase):
     """Errors must reach the terminal both before and after logging starts."""
 
-    def run_script(self, *args, position=None):
-        """Run the script with stub dependencies.
-
-        Returns (process, log text, csv text or None when the file was not created).
-        """
-        with tempfile.TemporaryDirectory() as tmpdir:
-            home = Path(tmpdir) / "home"
-            stub_bin = Path(tmpdir) / "bin"
-            home.mkdir()
-            stub_bin.mkdir()
-            (stub_bin / "ac").write_text(AC_STUB)
-            (stub_bin / "ac").chmod(0o755)
-            (stub_bin / "bc").write_text(BC_STUB)
-            (stub_bin / "bc").chmod(0o755)
-            (stub_bin / "setqdc").write_text("#!/bin/sh\nexit 0\n")
-            (stub_bin / "setqdc").chmod(0o755)
-            csv = Path(tmpdir) / "out.csv"
-            env = dict(os.environ)
-            env["HOME"] = str(home)
-            env["PATH"] = str(stub_bin) + os.pathsep + env.get("PATH", "")
-            if position is not None:
-                env["STUB_POSITION"] = position
-            proc = subprocess.run(
-                [BASH, str(SCRIPT_PATH), "--csv-output", str(csv)] + list(args),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                env=env,
-                timeout=60,
-            )
-            logs = list((home / "logs").glob("*.log"))
-            log_text = logs[0].read_text() if logs else ""
-            csv_text = csv.read_text() if csv.exists() else None
-        return proc, log_text, csv_text
-
     def test_validation_error_after_log_redirect_reaches_terminal_stderr(self):
         # Regression: die() wrote only to stderr, which the logging redirect sends
         # to the log file, so validation and timeout errors never reached the screen.
-        proc, log_text, _ = self.run_script("--az-start", "100", "--az-end", "100")
+        proc, log_text, _ = run_script("--az-start", "100", "--az-end", "100")
 
         self.assertEqual(proc.returncode, 1)
         self.assertIn("ERROR: AZ_START and AZ_END must be different", proc.stderr)
         self.assertIn("ERROR: AZ_START and AZ_END must be different", log_text)
 
     def test_option_error_before_log_redirect_is_printed_once(self):
-        proc, _, _ = self.run_script("--bogus")
+        proc, _, _ = run_script("--bogus")
 
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stderr, "ERROR: Unknown option: --bogus (run with --help)\n")
 
     def test_tolerances_option_is_validated(self):
-        proc, _, _ = self.run_script("--tolerance", "abc")
+        proc, _, _ = run_script("--tolerance", "abc")
 
         self.assertEqual(proc.returncode, 1)
         self.assertIn("TOLERANCE must be an integer", proc.stderr)
@@ -115,14 +169,14 @@ class AntennaMoveTestErrorOutputTests(unittest.TestCase):
         ]
         for args, message in cases:
             with self.subTest(args=args):
-                proc, _, _ = self.run_script(*args)
+                proc, _, _ = run_script(*args)
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn(message, proc.stderr)
 
     def test_oversized_values_are_rejected(self):
         # Values beyond 64-bit arithmetic must fail validation, not abort in
         # the middle of a sweep.
-        proc, _, _ = self.run_script("--tolerance", "99999999999999999999999")
+        proc, _, _ = run_script("--tolerance", "99999999999999999999999")
 
         self.assertEqual(proc.returncode, 1)
         self.assertIn("TOLERANCE must be an integer", proc.stderr)
@@ -130,47 +184,11 @@ class AntennaMoveTestErrorOutputTests(unittest.TestCase):
 
 @unittest.skipIf(BASH is None, "bash is not available")
 class AntennaMoveTestSettlingTests(unittest.TestCase):
-    """Position timeout, --skip-on-timeout, and --tolerance behavior.
-
-    All use --position-timeout 1 and stub positions, so each poll cycle is ~1 s.
-    """
-
-    def run_script(self, *args, position=None, move_exit=None):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            home = Path(tmpdir) / "home"
-            stub_bin = Path(tmpdir) / "bin"
-            home.mkdir()
-            stub_bin.mkdir()
-            (stub_bin / "ac").write_text(AC_STUB)
-            (stub_bin / "ac").chmod(0o755)
-            (stub_bin / "bc").write_text(BC_STUB)
-            (stub_bin / "bc").chmod(0o755)
-            (stub_bin / "setqdc").write_text("#!/bin/sh\nexit 0\n")
-            (stub_bin / "setqdc").chmod(0o755)
-            csv = Path(tmpdir) / "out.csv"
-            env = dict(os.environ)
-            env["HOME"] = str(home)
-            env["PATH"] = str(stub_bin) + os.pathsep + env.get("PATH", "")
-            if position is not None:
-                env["STUB_POSITION"] = position
-            if move_exit is not None:
-                env["STUB_MOVE_EXIT"] = str(move_exit)
-            proc = subprocess.run(
-                [BASH, str(SCRIPT_PATH), "--csv-output", str(csv), "--position-timeout", "1"] + list(args),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                env=env,
-                timeout=60,
-            )
-            logs = list((home / "logs").glob("*.log"))
-            log_text = logs[0].read_text() if logs else ""
-            csv_text = csv.read_text() if csv.exists() else None
-        return proc, log_text, csv_text
+    """Position timeout, --skip-on-timeout, and --tolerance behavior, with stub positions."""
 
     def test_position_timeout_aborts_by_default(self):
         # Stub position is 180 degrees away from every commanded target.
-        proc, log_text, _ = self.run_script(
+        proc, log_text, _ = run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10", position="Az: 180.00 El: 180.00"
         )
 
@@ -179,7 +197,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         self.assertIn("Antenna did not reach target position within 1s", log_text)
 
     def test_skip_on_timeout_warns_continues_and_skips_rows(self):
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10", "--skip-on-timeout",
             position="Az: 180.00 El: 180.00",
         )
@@ -193,7 +211,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
     def test_tolerance_allows_wider_settling(self):
         # Stub sits 3.5 degrees (35 tenths) off target: outside the default
         # 20-tenths tolerance, inside an explicit --tolerance 40.
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10", "--tolerance", "40"
         )
 
@@ -209,7 +227,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         # stub sits 35 tenths off target, so widening the default to >= 35 would make
         # this settle (rc 0) instead of timing out. Pairs with
         # test_tolerance_allows_wider_settling.
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-start", "0", "--az-end", "100", "--az-step", "100", "--el-start", "0", "--el-end", "0"
         )
 
@@ -220,7 +238,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
     def test_zero_tolerance_is_accepted(self):
         # "0" must pass the strict is_uint (plain zero is valid) and exact
         # readings settle; the off-target second azimuth then times out.
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10",
             "--el-start", "0", "--el-end", "0", "--tolerance", "0",
             position="Az: 0.00 El: 0.00",
@@ -238,7 +256,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         # Regression: "Az: ." passed the empty-string guard, bc produced no
         # tenths, and $(( )) read the empty value as 0 - a bogus near-zero
         # position could falsely satisfy the tolerance check.
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10",
             "--el-start", "0", "--el-end", "0",
             position="Az: . El: .",
@@ -254,7 +272,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         # Regression: telemetry above 360 degrees made the wrap-around
         # difference negative (3600 - 36050), which always passed the
         # tolerance check and falsely reported settled positions.
-        proc, log_text, _ = self.run_script(
+        proc, log_text, _ = run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10",
             "--el-start", "0", "--el-end", "0", "--tolerance", "40",
             position="Az: 3605.0 El: 0.0",
@@ -266,7 +284,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
     def test_wrapped_azimuth_within_tolerance_settles(self):
         # 3600.5 degrees is 0.5 degrees past a full turn: after normalization
         # it is 5 tenths from azimuth 0 and must settle.
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10",
             "--el-start", "0", "--el-end", "0", "--tolerance", "40",
             position="Az: 3600.5 El: 0.0",
@@ -284,7 +302,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         # reject anything beyond 12 digits of tenths instead: bash's % then
         # silently wraps (and keeps the dividend's sign), which would let
         # garbage readings fake a settled position.
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-start", "1230", "--az-end", "1240", "--az-step", "10",
             "--el-start", "0", "--el-end", "0",
             position="Az: 1234567890123.0 El: 0.0",
@@ -301,7 +319,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         # deg from the 219.0 deg target - a false settle within the default
         # 2.0 deg tolerance. Whatever the stub bc produces for this value,
         # it must never settle and the run must end in a timeout.
-        proc, log_text, _ = self.run_script(
+        proc, log_text, _ = run_script(
             "--az-start", "2190", "--az-end", "2200", "--az-step", "10",
             "--el-start", "0", "--el-end", "0",
             position="Az: 1844674407370954662.0 El: 0.0",
@@ -316,7 +334,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         # wraps long output lines); the polling loop must keep rejecting
         # them until the timeout instead of aborting mid-sweep.
         huge = "9" * 90 + ".0"
-        proc, log_text, _ = self.run_script(
+        proc, log_text, _ = run_script(
             "--az-start", "2190", "--az-end", "2200", "--az-step", "10",
             "--el-start", "0", "--el-end", "0",
             position="Az: {} El: 0.0".format(huge),
@@ -330,7 +348,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         # Regression: errexit+pipefail turned one transient ac failure into an
         # abort with no operator-visible message. Now it warns, and the settle
         # check (position reached anyway) decides the CSV row.
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-start", "0", "--az-end", "10", "--az-step", "10",
             "--el-start", "0", "--el-end", "0",
             "--tolerance", "20", position="Az: 0.00 El: 0.00", move_exit=3,
@@ -352,7 +370,7 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
         ]
         for args in cases:
             with self.subTest(args=args):
-                proc, log_text, csv_text = self.run_script(*args, position="Az: 0.0 El: 0.0")
+                proc, log_text, csv_text = run_script(*args, position="Az: 0.0 El: 0.0")
 
                 self.assertEqual(proc.returncode, 1, msg=log_text)
                 self.assertIn("tolerance: 9 tenths" if len(args) == 2 else "tolerance:", proc.stderr)
@@ -360,13 +378,13 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
                 self.assertEqual(len(csv_text.splitlines()), 2)
 
     def test_tolerance_as_large_as_the_step_warns(self):
-        _, log_text, _ = self.run_script("--az-end", "10", "--tolerance", "10", position="Az: 0.0 El: 0.0")
+        _, log_text, _ = run_script("--az-end", "10", "--tolerance", "10", position="Az: 0.0 El: 0.0")
 
         self.assertIn("WARNING: the tolerance is not smaller than the step", log_text)
 
     def test_readings_just_below_zero_settle(self):
         # Regression: a minus sign made the reading unparseable, so the run timed out.
-        proc, log_text, csv_text = self.run_script(
+        proc, log_text, csv_text = run_script(
             "--az-end", "10", "--tolerance", "20", position="Az: -0.1 El: -0.2"
         )
 
@@ -377,14 +395,14 @@ class AntennaMoveTestSettlingTests(unittest.TestCase):
     def test_negative_azimuth_is_compared_around_the_circle(self):
         # -180 is 180 degrees, 90 away from 270. Without normalizing, the wrap-around
         # difference is negative and passes any tolerance.
-        proc, _, csv_text = self.run_script("--az-start", "2700", "--az-end", "2710", position="Az: -180.0 El: 0.0")
+        proc, _, csv_text = run_script("--az-start", "2700", "--az-end", "2710", position="Az: -180.0 El: 0.0")
 
         self.assertEqual(proc.returncode, 1)
         self.assertIn("Az diff: 900 tenths", proc.stderr)
         self.assertEqual(len(csv_text.splitlines()), 1)
 
     def test_negative_reading_far_from_the_target_does_not_settle(self):
-        proc, _, csv_text = self.run_script("--az-end", "10", position="Az: -0.1 El: -45.0")
+        proc, _, csv_text = run_script("--az-end", "10", position="Az: -0.1 El: -45.0")
 
         self.assertEqual(proc.returncode, 1)
         self.assertIn("El diff: 450 tenths", proc.stderr)
@@ -399,15 +417,9 @@ class AntennaMoveTestOutputTests(unittest.TestCase):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         self.dir = Path(tmpdir.name)
-        self.home = self.dir / "home"
-        stub_bin = self.dir / "bin"
-        self.home.mkdir()
-        stub_bin.mkdir()
-        for name, text in [("ac", AC_STUB), ("bc", BC_STUB), ("setqdc", "#!/bin/sh\nexit 0\n")]:
-            (stub_bin / name).write_text(text)
-            (stub_bin / name).chmod(0o755)
-        self.env = dict(os.environ, HOME=str(self.home), STUB_POSITION="Az: 0.0 El: 0.0")
-        self.env["PATH"] = str(stub_bin) + os.pathsep + self.env.get("PATH", "")
+        self.env = install_stubs(self.dir)
+        self.env["STUB_POSITION"] = "Az: 0.0 El: 0.0"
+        self.home = Path(self.env["HOME"])
 
     def command(self, csv):
         return [BASH, str(SCRIPT_PATH), "--az-end", "10", "--tolerance", "20", "--csv-output", str(csv)]
