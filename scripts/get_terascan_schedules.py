@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-"""
-Get TeraScan schedules locally (and optionally from a remote host) and write them to /tmp.
+"""Write the TeraScan schedule of this host, and optionally of a remote one, to /tmp.
 
-Behavior:
-- Runs /opt/terascan/bin/listsched locally and writes to /tmp/<hostname>.sched
-- If --remote <host> is provided, also runs the same command via SSH on that host and writes to /tmp/<remotehost>.sched
-
-Notes:
-- Python 3.6 compatible (RHEL7)
-- Exits non-zero if any requested invocation fails
+See docs/get_terascan_schedules.md. Runs on Python 3.6+ (RHEL 7), as a single file with no
+other dependencies.
 """
 
 import argparse
@@ -24,23 +18,15 @@ from typing import List, Optional
 
 LISTSCHED = "/opt/terascan/bin/listsched"
 OUTPUT_DIR = "/tmp"
-TIMEOUT_SECS = 120  # reasonable default timeout per call
+TIMEOUT_SECS = 120  # per call
 
 
 def sanitize_label(host: str) -> str:
-    """Return a safe filename label derived from a host string.
-    Examples:
-      'user@host.example.com' -> 'host.example.com'
-      'host:2222' -> 'host'
-    Only allow [A-Za-z0-9_.-] in the result; replace others with '_'.
-    """
-    # strip user@
+    """Return host as a safe file name: no user@ or :port, only [A-Za-z0-9_.-], '_' for the rest."""
     if "@" in host:
         host = host.split("@", 1)[1]
-    # strip :port
     if ":" in host:
         host = host.split(":", 1)[0]
-    # sanitize
     return re.sub(r"[^A-Za-z0-9_.-]", "_", host)
 
 
@@ -92,9 +78,7 @@ def run_local() -> str:
 
 def run_remote(host: str) -> str:
     """Run listsched on a remote host via SSH and return stdout as text."""
-    # Pass the entire remote command as a single string so the remote shell
-    # receives it intact; splitting it into separate argv elements causes SSH
-    # to join them with spaces, which breaks shell parsing of the "&&".
+    # One string, because ssh joins separate argv elements with spaces, which breaks the "&&".
     # bash -c because the remote login shell may not support "source".
     remote_cmd = "bash -c " + shlex.quote("source /opt/terascan/etc/tscan.bash_profile && " + LISTSCHED)
     try:
@@ -116,31 +100,23 @@ def run_remote(host: str) -> str:
 def _open_for_write(path: str):
     """Open path for writing, refusing to follow a pre-existing symlink.
 
-    The /tmp/<label>.sched names this tool writes are predictable from the
-    host string, so on shared stations a pre-created symlink must not be able
-    to redirect a write elsewhere.
+    The file names are predictable, so on a shared station another user could otherwise
+    redirect a write.
     """
     if os.path.islink(path):
         raise RuntimeError("refusing to write through symlink: {}".format(path))
     return open(path, "w", encoding="utf-8")
 
 
-def write_output(label: str, content: str) -> str:
-    """Write schedule content to a file under OUTPUT_DIR using a sanitized label.
+def write_output(host: str, content: str) -> str:
+    """Write a host's schedule to OUTPUT_DIR/<label>.sched and return the path.
 
-    The label is constrained to characters in [A-Za-z0-9_.-]; all other characters
-    are replaced with '_'. This prevents path traversal and other unsafe filenames
-    even if an unsanitized label is passed by callers.
-
-    Raises:
-        ValueError: If the sanitized label is empty.
-        RuntimeError: If the target path is an existing symlink.
+    Raises ValueError if the host leaves no label, or RuntimeError if the path is a symlink.
     """
-    # Sanitize label to ensure it cannot escape OUTPUT_DIR or create unexpected paths.
-    safe_label = re.sub(r"[^A-Za-z0-9_.-]", "_", label)
-    if not safe_label:
+    label = sanitize_label(host)
+    if not label:
         raise ValueError("label must contain at least one valid character")
-    path = os.path.join(OUTPUT_DIR, "{}.sched".format(safe_label))
+    path = os.path.join(OUTPUT_DIR, "{}.sched".format(label))
     with _open_for_write(path) as f:
         f.write(content)
     return path
@@ -157,21 +133,18 @@ def main(argv: Optional[list] = None) -> int:
 
     failures = 0
 
-    # Local
-    local_host = socket.gethostname()
     try:
         out = run_local()
-        path = write_output(sanitize_label(local_host), out)
+        path = write_output(socket.gethostname(), out)
         print("Wrote local schedule to {}".format(path))
     except Exception as e:  # noqa: BLE001 (broad except acceptable for CLI reporting)
         failures += 1
         print("ERROR: {}".format(e), file=sys.stderr)
 
-    # Remote
     if args.remote:
         try:
             out = run_remote(args.remote)
-            path = write_output(sanitize_label(args.remote), out)
+            path = write_output(args.remote, out)
             print("Wrote remote schedule to {}".format(path))
         except Exception as e:  # noqa: BLE001
             failures += 1

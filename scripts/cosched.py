@@ -1,147 +1,16 @@
 #!/usr/bin/env python3
-"""
-Co-scheduler: Read one or more satellite schedule files, deduplicate passes, and build
-one or more new schedules maximizing the number of passes while ensuring at least
-190 seconds between passes on each schedule. Start times may only move forward
-(in 10-second steps) and durations may only be reduced (in 10-second steps).
+"""Share satellite passes out between TeraScan stations.
 
-Scheduling rules:
-- Do not delay a pass start by more than --max-start-delay seconds (default: 180).
-    If more delay would be required to satisfy the gap to the previous pass, trim the
-    previous pass duration (in 10-second steps) to create the gap. If even trimming the
-    previous pass within the allowed trim cap cannot create the required gap without
-    exceeding the start-delay cap, the pass is skipped. Only a pass that starts before
-    the new pass's latest allowed start counts as the previous pass; a pass that starts
-    later is never trimmed to make room.
-- Do not reduce any pass's duration by more than --max-trim seconds in total
-    relative to its original duration (default: 180 seconds).
-- Do not trim any pass below --min-duration seconds (default: 180). A pass requested
-    shorter than that is scheduled at full length and never trimmed.
-- A pass that has been placed is never removed to make room for another. It may still be
-    trimmed or delayed within the limits above, even for a lower-priority pass.
-- Passes shorter than 10 seconds floor to 0 seconds, so they are treated as unscheduled
-    and written to /tmp/cosched_not_scheduled.
-- When inserting a pass between two existing passes, the required trailing gap is created
-    by splitting the adjustment between trimming the new pass's stop time and delaying the
-    first following pass's start, so neither pass bears the full cost. The first following
-    pass absorbs as much as its remaining start-delay budget allows; the new pass is
-    trimmed for the remainder. If the cascade from delaying the first following pass
-    exceeds any later pass's start-delay budget, the algorithm falls back to cascade-
-    delaying all following passes without trimming the new pass.
-- Passes whose original start time is in the past (by the host's local clock) are skipped.
-- If one of them is still running, nothing is placed on its station's channel until it ends
-    and the gap has passed.
-- Assignment is greedy: passes are processed in priority order (lower number = higher
-    priority), then by start time within each priority level. Each pass is placed on the
-    channel that allows the earliest adjusted start via greedy append; ties resolved by
-    longest duration, then lowest channel index. If append fails on all channels, an
-    insertion fallback tries every position within each channel, adjusting surrounding
-    passes only when necessary and preferring positions that require no such adjustments.
+Reads one schedule per station, from files or with --fetch from the stations themselves,
+removes duplicate passes, and places the rest on one channel per schedule so that every
+channel keeps its gap between passes. Each channel then replaces its station's schedule
+through clearsched and mansched.
 
-Input format (space-separated, header lines start with '#'):
-#  state  pri  satel    telem       date    day    time    durat  post_process
- 1  sched   3  metop-3   ahrpt    2025/08/18 230  19:08:50  12:50
+docs/cosched.md describes the placement rules, station checks and failure behavior; --help
+lists the options.
 
-The post_process column is ignored, and lines that do not match this layout are skipped.
-
-Assumptions:
-- Duplicate passes are identified by (satellite, telemetry) with start times within 30 seconds
-  of each other. The earlier start time is kept; the lower priority value wins on ties.
-- All passes (sched/confl/etc.) are candidates for scheduling.
-- When adjusting, we adhere to 10-second granularity; times are ceiled, durations are floored.
-
-Usage (file mode):
-    cosched.py <input1> [<input2> ...] [--out <path>] [--out <path>] ... \
-        [--gap 190] [--max-trim 180] [--min-duration 180] [--max-start-delay 180] \
-        [--timeout-secs 120] [--ssh-connect-timeout 30] \
-        [--ssh-keepalive-interval 30] [--ssh-keepalive-count-max 3] \
-        [--remote-batch-secs-per-pass 10] \
-        [--remote-host user@host] [--remote-host user@host2] ... \
-        [--exclude-sat SAT] [--local-exclude-sat SAT] [--remote-exclude-sat SAT] ... \
-        [--sat-priority SAT=PRIORITY] ... [--dry-run]
-
-Satellite exclusion:
-- --exclude-sat SAT        Exclude a satellite from ALL channels (repeat for multiple).
-- --local-exclude-sat SAT  Exclude a satellite from the local channel (channel 1) only.
-- --remote-exclude-sat SAT Exclude a satellite from all remote channels (channels 2+) only.
-
-Exclusions are case-insensitive and are applied during scheduling so excluded passes on
-one channel can still be placed on channels where they are not excluded. In fetch mode,
-local/remote exclusions follow the actual source of each successfully fetched channel,
-even if earlier fetch failures change the surviving channel order.
-
-Satellite priority overrides:
-- --sat-priority SAT=PRIORITY  Override the scheduled priority for a satellite across all
-    channels (repeat for multiple; case-insensitive). Applied after scheduling, before
-    writing output files and submitting to mansched, so it does not change which passes
-    are scheduled or on which channel; it only sets the priority recorded in the outputs
-    and passed to mansched. Unscheduled passes keep their input priority.
-
-Usage (fetch mode):
-    cosched.py --fetch [--remote-host user@host] [--remote-host user@host2] ...
-
-In fetch mode, listsched is run locally and on each --remote-host. The results are written
-to /tmp/local_<hostname>.sched and /tmp/remote_<host>.sched and then used as the channel
-inputs automatically. The number of
-channels equals the number of successfully fetched schedules that contain at least one
-pass entry. Fetches that return only the header are treated as failures.
-By default, /opt/terascan/bin/resched is run before listsched during each fetch.
-Use --no-resched to skip that pre-step.
-
-In both modes:
-- Outputs default to sibling files next to the first input: cosched_out_1 ... cosched_out_N.
-- In fetch mode, --out values and default output names follow the source each channel
-    was fetched from (first --out / cosched_out_1 = local, then one per --remote-host in
-    order), so a failed fetch never shifts another source's output onto the wrong path.
-- In file mode, channel 1 is pushed locally via clearsched + mansched.
-- In file mode, each additional channel maps to the corresponding --remote-host (in order)
-    and is pushed over SSH. If more channels than --remote-host entries, the extra channels
-    are written locally but not pushed remotely.
-- In fetch mode, each successfully fetched channel is pushed back to the source it was
-    fetched from, so partial fetch failures do not remap remote channels onto the wrong
-    targets.
-- clearsched/mansched failures abort the run immediately so later channels are not
-    modified after a failed push step.
-- A channel whose schedule ends up empty is never pushed: clearsched and mansched
-    are skipped and that station keeps its existing schedule. Use --dry-run to write
-    the output files and print the clearsched/mansched plan without touching any
-    station. Stations are still checked, but a failed check only prints a warning.
-- Every station with passes to load, the local one included, is checked before any
-    schedule is changed: it must be reachable and have clearsched and mansched. If any
-    check fails, the run aborts without clearing any station. Stations whose channel has
-    no passes to load are not contacted at all.
-- Telemetry is mapped to chain numbers from each station's own system.config, read
-    during that check. If it is missing or has no usable entries, a warning is printed
-    and the built-in chain numbers are used.
-- Repeating a --remote-host is rejected, because its second load would clear its first.
-    Two different names for the same station are not detected.
-- Passes that could not be placed on any channel (past passes, passes blocked by the gap,
-    trim, minimum-duration and start-delay limits on all channels, or passes shorter than
-    10 seconds) are
-    written to /tmp/cosched_not_scheduled in the same
-  schedule file format.
-- A remote station is cleared and loaded in a single SSH session, so no second
-    connection can fail once the station has been cleared. The session stops before clearsched if the TeraScan
-    profile cannot be sourced, and stops at the first failing clearsched or mansched. If
-    the connection is lost or times out, the error says that the station's state is unknown.
-
-All subprocess calls (clearsched, mansched, listsched, remote SSH) use
---timeout-secs (default: 120), except a remote load: because clearsched and all of a
-host's mansched calls share one SSH session, it gets --timeout-secs twice plus
---remote-batch-secs-per-pass (default: 10) for each pass. SSH connection
-and keepalive behavior are configurable with --ssh-connect-timeout,
---ssh-keepalive-interval, and --ssh-keepalive-count-max. Remote commands source
-/opt/terascan/etc/tscan.bash_profile before executing.
-
-Compatible with Python 3.6+ (RHEL 7).
-
-RHEL 6 Python 3 installation notes:
-- Requires Software Collections (SCL) for Python 3.6+.
-yum install rh-python36
-scl enable rh-python36 bash
-
-Change shebang to: #!/usr/bin/env /opt/rh/rh-python36/root/usr/bin/python3
-
+Runs on Python 3.6+ (RHEL 7; see the docs for RHEL 6), as a single file with no other
+dependencies.
 """
 
 import argparse
@@ -154,19 +23,22 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
-from typing import Callable, List, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
 HEADER = "#  state  pri  satel    telem       date    day    time    durat  post_process"
-LISTSCHED = "/opt/terascan/bin/listsched"   # listsched binary path
-RESCHED = "/opt/terascan/bin/resched"       # resched binary path (fetch pre-step)
-CLEARSCHED = "/opt/terascan/bin/clearsched" # clearsched binary path
-MANSCHED = "/opt/terascan/bin/mansched"     # mansched binary path
+LISTSCHED = "/opt/terascan/bin/listsched"
+RESCHED = "/opt/terascan/bin/resched"
+CLEARSCHED = "/opt/terascan/bin/clearsched"
+MANSCHED = "/opt/terascan/bin/mansched"
 PROFILE = "/opt/terascan/etc/tscan.bash_profile"  # TeraScan environment for bash
+SYSTEM_CONFIG = "/opt/terascan/pass/config/system.config"  # a station's chain numbers
+SCHED_DIR = "/tmp"  # where fetched schedules are written
 SSH_FAILED = 255  # ssh's own exit status when the connection fails or is lost
-SCHED_DIR = "/tmp"                           # directory for fetched .sched files
-SYSTEM_CONFIG = "/opt/terascan/pass/config/system.config"  # TeraScan system config
 DEFAULT_CHAIN = 1
 
 _FALLBACK_CHAIN_MAP = {
@@ -179,23 +51,20 @@ _FALLBACK_CHAIN_MAP = {
 }
 
 
-def chain_map_from_config(text: str, station_name: str) -> Dict[str, int]:
+def chain_map_from_config(text: str, station_name: str, warnings: List[str]) -> Dict[str, int]:
     """Return the telemetry-name -> chain-number map in the text of a station's system.config.
 
     Numeric sections (e.g. ``[1]``, ``[2]``) are chains and their telemetry.name is the
-    key, in lowercase. If the text has no usable entries, warns and returns the built-in
-    map instead.
+    key, in lowercase. If the text has no usable entries, adds a warning and returns the
+    built-in map instead.
     """
     chain_map = {}  # type: Dict[str, int]
     cfg = configparser.RawConfigParser()
     try:
         cfg.read_string(text)
     except configparser.Error as exc:
-        print(
-            "WARNING: could not parse {} on {}: {}; using built-in defaults".format(
-                SYSTEM_CONFIG, station_name, exc
-            ),
-            file=sys.stderr,
+        warnings.append(
+            "could not parse {} on {}: {}; using built-in defaults".format(SYSTEM_CONFIG, station_name, exc)
         )
         return _FALLBACK_CHAIN_MAP
     for section in cfg.sections():
@@ -207,60 +76,35 @@ def chain_map_from_config(text: str, station_name: str) -> Dict[str, int]:
         if telem:
             chain_map[telem] = chain
     if not chain_map:
-        print(
-            "WARNING: no telemetry chain map in {} on {}; using built-in defaults".format(
-                SYSTEM_CONFIG, station_name
-            ),
-            file=sys.stderr,
+        warnings.append(
+            "no telemetry chain map in {} on {}; using built-in defaults".format(SYSTEM_CONFIG, station_name)
         )
         return _FALLBACK_CHAIN_MAP
     return chain_map
 
 
 class Pass:
-    def __init__(
-        self,
-        idx,               # type: int
-        state,             # type: str
-        pri,               # type: int
-        sat,               # type: str
-        telem,             # type: str
-        date_str,          # type: str
-        doy,               # type: int
-        time_str,          # type: str
-        dur_str,           # type: str
-        start,             # type: datetime
-        dur_s,             # type: int
-        out_start=None,    # type: Optional[datetime]
-        out_dur_s=None,    # type: Optional[int]
-    ):
-        self.idx = idx
+    """One satellite pass as requested, plus its adjusted times once it is placed."""
+
+    def __init__(self, state: str, pri: int, sat: str, telem: str, start: datetime, dur_s: int):
         self.state = state
         self.pri = pri
         self.sat = sat
         self.telem = telem
-        self.date_str = date_str  # YYYY/MM/DD
-        self.doy = doy
-        self.time_str = time_str  # HH:MM:SS
-        self.dur_str = dur_str    # MM:SS
-
-        # Derived/parsed
-        self.start = start        # type: datetime
-        self.dur_s = dur_s        # type: int
-
-        # For output after scheduling
-        self.out_start = out_start      # type: Optional[datetime]
-        self.out_dur_s = out_dur_s      # type: Optional[int]
+        self.start = start
+        self.dur_s = dur_s
+        self.out_start = None  # type: Optional[datetime]
+        self.out_dur_s = None  # type: Optional[int]
 
 
 _LINE_RE = re.compile(
-    r"^\s*(?P<idx>\d+)\s+"
+    r"^\s*\d+\s+"
     r"(?P<state>\S+)\s+"
     r"(?P<pri>\d+)\s+"
     r"(?P<sat>\S+)\s+"
     r"(?P<telem>\S+)\s+"
     r"(?P<date>\d{4}/\d{2}/\d{2})\s+"
-    r"(?P<doy>\d{1,3})\s+"
+    r"\d{1,3}\s+"
     r"(?P<time>\d{2}:\d{2}:\d{2})\s+"
     r"(?P<dur>\d{1,3}:\d{2})"
 )
@@ -333,21 +177,7 @@ def latest_start_within_delay(original_start: datetime, max_start_delay: int) ->
 
 
 def parse_schedule(path: str) -> List[Pass]:
-    """
-    Parse a schedule file into a list of Pass objects.
-
-    Reads the file at the given path line by line, ignoring blank lines and
-    comments. Each matching line is parsed using the schedule line regex to
-    extract fields such as index, state, priority, satellite, telemetry, date,
-    day-of-year, time, and duration. The function computes the start datetime
-    and duration in seconds, then constructs a Pass for each valid line.
-
-    Args:
-        path: Path to the schedule file.
-
-    Returns:
-        A list of Pass instances parsed from the file.
-    """
+    """Return the passes in a schedule file, warning about lines it cannot read."""
     passes = []  # type: List[Pass]
     skipped = 0
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -358,22 +188,13 @@ def parse_schedule(path: str) -> List[Pass]:
             if not m:
                 skipped += 1
                 continue
-            idx = int(m.group("idx"))
-            state = m.group("state")
-            pri = int(m.group("pri"))
-            sat = m.group("sat")
-            telem = m.group("telem")
-            date_str = m.group("date")
-            doy = int(m.group("doy"))
-            time_str = m.group("time")
-            dur_str = m.group("dur")
             try:
-                start = datetime.strptime(f"{date_str} {time_str}", "%Y/%m/%d %H:%M:%S")
+                start = datetime.strptime("{date} {time}".format(**m.groupdict()), "%Y/%m/%d %H:%M:%S")
             except ValueError:  # e.g. 2026/02/30
                 skipped += 1
                 continue
-            dur_s = parse_duration_to_seconds(dur_str)
-            passes.append(Pass(idx, state, pri, sat, telem, date_str, doy, time_str, dur_str, start, dur_s))
+            dur_s = parse_duration_to_seconds(m.group("dur"))
+            passes.append(Pass(m.group("state"), int(m.group("pri")), m.group("sat"), m.group("telem"), start, dur_s))
     if skipped:
         print("WARNING: skipped {} unrecognized line(s) in {}".format(skipped, path), file=sys.stderr)
     return passes
@@ -381,10 +202,7 @@ def parse_schedule(path: str) -> List[Pass]:
 
 def schedule_content_has_passes(content: str) -> bool:
     """Return True when raw schedule content contains at least one pass entry."""
-    for line in content.splitlines():
-        if _LINE_RE.search(line):
-            return True
-    return False
+    return any(_LINE_RE.search(line) for line in content.splitlines())
 
 
 def dedupe_passes(passes: List[Pass]) -> List[Pass]:
@@ -414,8 +232,7 @@ def dedupe_passes(passes: List[Pass]) -> List[Pass]:
                 # Duplicate: existing has the earlier start (sorted order);
                 # exact start-time ties are won by lower priority value.
                 if p.start == existing.start and p.pri < existing.pri:
-                    # Keep the full winning pass payload (duration, index, etc.),
-                    # not just the priority value.
+                    # Keep the whole winning pass, not just its priority.
                     result[i] = p
                 matched = True
                 break
@@ -426,22 +243,7 @@ def dedupe_passes(passes: List[Pass]) -> List[Pass]:
 
 
 def format_output_line(idx: int, state: str, pri: int, sat: str, telem: str, dt: datetime, dur_s: int) -> str:
-    """
-    Format a single schedule entry as a fixed-width output line.
-
-    Args:
-        idx: The entry index for ordering.
-        state: The schedule state label.
-        pri: The priority value.
-        sat: The satellite identifier.
-        telem: The telemetry mode/identifier.
-        dt: The datetime of the scheduled start.
-        dur_s: The duration in seconds.
-
-    Returns:
-        A formatted string containing index, state, priority, satellite, telemetry,
-        date, day-of-year, time, and duration in mm:ss.
-    """
+    """Return one schedule entry in the column layout of HEADER."""
     date_str = dt.strftime("%Y/%m/%d")
     time_str = dt.strftime("%H:%M:%S")
     doy = dt.timetuple().tm_yday
@@ -453,20 +255,17 @@ def format_output_line(idx: int, state: str, pri: int, sat: str, telem: str, dt:
     )
 
 
+# (index, new start or None, new duration or None) for a placed pass that must change
+Adjustment = Tuple[int, Optional[datetime], Optional[int]]
+
+
 class Fit:
     """One way to fit a pass onto a ChannelSchedule, ready to hand to ChannelSchedule.place()."""
 
-    def __init__(
-        self,
-        position,     # type: int
-        start,        # type: datetime
-        dur_s,        # type: int
-        adjustments,  # type: List[Tuple[int, Optional[datetime], Optional[int]]]
-    ):
+    def __init__(self, position: int, start: datetime, dur_s: int, adjustments: List[Adjustment]):
         self.position = position
         self.start = start
         self.dur_s = dur_s
-        # (index, new start or None, new duration or None) for each placed pass that must change
         self.adjustments = adjustments
 
     @property
@@ -557,8 +356,7 @@ class ChannelSchedule:
             earliest = max(earliest, prev.out_start + timedelta(seconds=prev.out_dur_s) + self._gap)
         return ceil_start_within_delay(p.start, earliest, self._max_start_delay)
 
-    def _open_leading_gap(self, p, position):
-        # type: (Pass, int) -> Optional[Tuple[datetime, List[Tuple[int, Optional[datetime], Optional[int]]]]]
+    def _open_leading_gap(self, p: Pass, position: int) -> Optional[Tuple[datetime, List[Adjustment]]]:
         """Return (start for p, adjustments), trimming the pass before it only if delay is not enough."""
         start = self._earliest_start(p, position)
         if start is not None:
@@ -576,8 +374,7 @@ class ChannelSchedule:
             return None
         return start, [(position - 1, None, new_dur_s)]
 
-    def _open_trailing_gap(self, p, start, position):
-        # type: (Pass, datetime, int) -> Optional[Tuple[int, List[Tuple[int, Optional[datetime], Optional[int]]]]]
+    def _open_trailing_gap(self, p: Pass, start: datetime, position: int) -> Optional[Tuple[int, List[Adjustment]]]:
         """Return (duration for p, adjustments) that clear the pass at position.
 
         The following pass is delayed as far as its remaining delay budget allows and
@@ -604,14 +401,13 @@ class ChannelSchedule:
         delays = self._delay_from(position, clear_start)
         return None if delays is None else (dur_s, delays)
 
-    def _delay_from(self, position, earliest):
-        # type: (int, datetime) -> Optional[List[Tuple[int, Optional[datetime], Optional[int]]]]
+    def _delay_from(self, position: int, earliest: datetime) -> Optional[List[Adjustment]]:
         """Return the delays that let the pass at position start no sooner than earliest.
 
         Each delay cascades into the next pass until a gap absorbs it. Returns None if
         any pass would go over the start-delay cap.
         """
-        adjustments = []  # type: List[Tuple[int, Optional[datetime], Optional[int]]]
+        adjustments = []  # type: List[Adjustment]
         for index in range(position, len(self.passes)):
             placed = self.passes[index]
             if placed.out_start >= earliest:
@@ -639,38 +435,15 @@ def schedule_n_channels(
     min_duration_seconds: int = 180,
     station_passes: Optional[List[List[Pass]]] = None,
 ) -> Tuple[List[List[Pass]], List[Pass]]:
-    """Assign passes to N channels while enforcing gaps, start delays, and trim limits.
+    """Place passes on channels in priority order; return (placed passes per channel, unscheduled).
 
-    Passes are sorted by priority (lower number = higher priority) then start time so
-    that higher-priority passes claim channel slots first.  For each pass, every channel
-    is evaluated for appending and the one yielding the earliest adjusted start is chosen
-    (ties broken by longest adjusted duration, then lowest channel index).  When all
-    channels reject the append attempt, a secondary insertion pass tries to slot the pass
-    at any earlier position within each channel by trimming the preceding scheduled pass
-    and/or forward-shifting following scheduled passes, within their respective trim and
-    start-delay budgets.  Passes whose original start time is already in the past are
-    silently skipped.
+    Each pass is appended to the channel where it can start earliest, or inserted between
+    placed passes if no channel can append it. ChannelSchedule enforces the limits.
 
     Args:
-        passes: List of Pass objects to schedule.
-        n_channels: Number of output channels to fill.
-        gap_seconds: Minimum gap between consecutive passes on a channel.
-        max_trim_seconds: Maximum total trim allowed on a previous pass duration.
-        max_start_delay: Maximum delay allowed to push a pass start later.
-        channel_exclude_sats: Optional per-channel exclusion sets. If provided,
-            channel_exclude_sats[i] is a set of lowercase satellite names that
-            must not be assigned to channel i. A pass excluded from one channel
-            may still be placed on a channel where it is not excluded.
-        min_duration_seconds: Length below which no pass is trimmed. Passes requested
-            shorter than this are scheduled at full length.
-        station_passes: Optional passes on each channel's own station now, before
+        channel_exclude_sats: Lowercase satellite names that each channel must not get.
+        station_passes: The passes each channel's own station has now, before
             deduplication. A channel stays empty until the ones already running end.
-
-    Returns:
-        A tuple of (channels, unscheduled) where channels is a list of n_channels
-        lists each containing scheduled Pass objects with adjusted out_start and
-        out_dur_s fields, and unscheduled is a list of Pass objects that could not
-        be placed on any channel (including passes whose start time is in the past).
     """
     now = datetime.now()
     channels = [
@@ -685,10 +458,7 @@ def schedule_n_channels(
     ]
     unscheduled = []  # type: List[Pass]
 
-    # Process higher-priority passes first (lower pri number = higher priority);
-    # within the same priority level, preserve start-time order.
     for p in sorted(passes, key=lambda p: (p.pri, p.start)):
-        # Skip passes whose original start time is already in the past
         if p.start < now:
             unscheduled.append(p)
             continue
@@ -734,20 +504,7 @@ def _open_for_write(path: str):
 
 
 def write_schedule(path: str, passes: List[Pass]) -> None:
-    """Write a scheduling file to the given path.
-
-    Builds a list of output lines starting with the global header, then formats one
-    line per pass using `format_output_line`. For each pass, it uses `out_start`
-    and `out_dur_s` when available, otherwise falls back to `start` and `dur_s`.
-    The file is written as UTF-8 with a trailing newline.
-
-    Args:
-        path: Destination file path for the schedule output.
-        passes: Iterable of Pass objects to serialize.
-
-    Returns:
-        None
-    """
+    """Write passes to a schedule file, with their adjusted times if they have been placed."""
     lines = [HEADER, ""]  # type: List[str]
     for i, p in enumerate(passes, start=1):
         dt = p.out_start or p.start
@@ -777,6 +534,25 @@ class StationSettings:
         self.run_resched = run_resched  # run resched before listsched when fetching
 
 
+_interrupted = threading.Event()  # tells the threads of in_parallel() to give up
+
+
+def in_parallel(function: Callable[[Any], Any], items: List[Any]) -> List[Future]:
+    """Call function on every item at the same time; return the finished futures in item order.
+
+    Ctrl-C reaches only the main thread, so it is passed on to the processes that the
+    other threads are waiting for.
+    """
+    with ThreadPoolExecutor(max_workers=len(items) or 1) as pool:
+        futures = [pool.submit(function, item) for item in items]
+        try:
+            wait(futures)
+        except BaseException:
+            _interrupted.set()
+            raise
+    return futures
+
+
 def run_captured(argv, timeout):
     # type: (List[str], int) -> subprocess.CompletedProcess
     """Run argv and return the finished process with its output as text.
@@ -786,6 +562,7 @@ def run_captured(argv, timeout):
     it then waits, with no limit, for the rest to finish. Bytes that are not UTF-8 are
     kept as \\xNN instead of raising.
     """
+    deadline = time.monotonic() + timeout
     with subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
@@ -795,7 +572,13 @@ def run_captured(argv, timeout):
         start_new_session=True,  # puts argv in a process group of its own
     ) as proc:
         try:
-            out, err = proc.communicate(timeout=timeout)
+            while True:
+                try:
+                    out, err = proc.communicate(timeout=max(0, min(0.5, deadline - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:  # a later call still returns all the output
+                    if _interrupted.is_set() or time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(argv, timeout)
         except BaseException:  # Ctrl-C no longer reaches the group by itself
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -852,26 +635,23 @@ def _is_executable(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def telemetry_to_chain(telem: str, chain_map: Dict[str, int]) -> int:
+def telemetry_to_chain(telem: str, chain_map: Dict[str, int], warnings: List[str]) -> int:
     """Map telemetry to a TeraScan chain number using a station's chain_map.
 
-    Unknown telemetry falls back to DEFAULT_CHAIN and prints a warning to stderr.
+    Unknown telemetry falls back to DEFAULT_CHAIN and adds a warning.
     """
     key = (telem or "").strip().lower()
     if key not in chain_map:
-        print(
-            "WARNING: no chain mapping for telemetry {!r}; using chain {}".format(telem, DEFAULT_CHAIN),
-            file=sys.stderr,
-        )
+        warnings.append("no chain mapping for telemetry {!r}; using chain {}".format(telem, DEFAULT_CHAIN))
         return DEFAULT_CHAIN
     return chain_map[key]
 
 
-def mansched_commands(passes: List[Pass], chain_map: Dict[str, int]) -> List[List[str]]:
+def mansched_commands(passes: List[Pass], chain_map: Dict[str, int], warnings: List[str]) -> List[List[str]]:
     """Return the mansched calls that load passes, in start-time order.
 
-    chain_map is the telemetry -> chain mapping of the station being loaded.
-    Zero-length passes are left out.
+    chain_map is the telemetry -> chain mapping of the station being loaded. Telemetry it
+    lacks adds a warning. Zero-length passes are left out.
     """
     commands = []  # type: List[List[str]]
     for p in sorted(passes, key=lambda x: x.out_start or x.start):
@@ -883,7 +663,7 @@ def mansched_commands(passes: List[Pass], chain_map: Dict[str, int]) -> List[Lis
             MANSCHED,
             "telemetry={}".format(p.telem),
             "satellite={}".format(p.sat),
-            "chain={}".format(telemetry_to_chain(p.telem, chain_map)),
+            "chain={}".format(telemetry_to_chain(p.telem, chain_map, warnings)),
             "start_date={}".format(start.strftime("%Y/%m/%d")),
             "start_time={}".format(start.strftime("%H:%M:%S")),
             "duration={}".format(seconds_to_mmss(dur_s)),
@@ -904,12 +684,14 @@ class Load:
     commands are the mansched calls run() makes, in order, once the station is cleared.
     problem says why the station cannot be loaded, or is None. A load with a problem
     still lists its commands, using the built-in chain numbers, but refuses to run.
+    warnings are for the operator and do not stop the load.
     """
 
-    def __init__(self, commands, clear_and_load, problem=None):
-        # type: (List[List[str]], Callable[[List[List[str]]], None], Optional[str]) -> None
+    def __init__(self, commands, clear_and_load, problem=None, warnings=()):
+        # type: (List[List[str]], Callable[[List[List[str]]], None], Optional[str], Sequence[str]) -> None
         self.commands = commands
         self.problem = problem
+        self.warnings = warnings
         self._clear_and_load = clear_and_load
 
     def run(self) -> None:
@@ -927,7 +709,7 @@ class Station:
     """A TeraScan host whose pass schedule can be fetched and replaced.
 
     fetch() and prepare() change no schedule; only running the Load that prepare()
-    returns does.
+    returns does. They print nothing, so several stations can be contacted at once.
     """
 
     def __init__(self, name: str, settings: StationSettings):
@@ -941,15 +723,16 @@ class Station:
     def prepare(self, passes: List[Pass]) -> Load:
         """Check the station and return the load that would replace its schedule with passes."""
         problem = None  # type: Optional[str]
+        warnings = []  # type: List[str]
         try:
-            chain_map = self._check()
+            chain_map = chain_map_from_config(self._check(), self.name, warnings)
         except RuntimeError as exc:
             problem = str(exc)
             chain_map = _FALLBACK_CHAIN_MAP
-        return Load(mansched_commands(passes, chain_map), self._clear_and_load, problem)
+        return Load(mansched_commands(passes, chain_map, warnings), self._clear_and_load, problem, warnings)
 
-    def _check(self) -> Dict[str, int]:
-        """Confirm the station can be loaded and return its telemetry -> chain map.
+    def _check(self) -> str:
+        """Confirm the station can be loaded and return the text of its system.config, if any.
 
         Changes nothing. Raises RuntimeError if the station cannot be reached or lacks
         clearsched or mansched.
@@ -980,16 +763,15 @@ class LocalStation(Station):
         cmd += shlex.quote(LISTSCHED)
         return _read_output(["bash", "-c", cmd], self._settings.timeout_secs, "listsched")
 
-    def _check(self) -> Dict[str, int]:
+    def _check(self) -> str:
         for path in (CLEARSCHED, MANSCHED):
             if not _is_executable(path):
                 raise RuntimeError("Command not found or not executable: {}".format(path))
         try:
             with open(SYSTEM_CONFIG, "r", encoding="utf-8", errors="ignore") as f:
-                config = f.read()
+                return f.read()
         except OSError:
-            config = ""  # as for a remote station: warn and use the built-in chain numbers
-        return chain_map_from_config(config, self.name)
+            return ""  # as for a remote station: warn and use the built-in chain numbers
 
     def _clear_and_load(self, commands: List[List[str]]) -> None:
         timeout = self._settings.timeout_secs
@@ -1024,7 +806,7 @@ class RemoteStation(Station):
         script += shlex.quote(LISTSCHED)
         return self._read("bash -lc " + shlex.quote(script))
 
-    def _check(self) -> Dict[str, int]:
+    def _check(self) -> str:
         script = (
             "for cmd in {clearsched} {mansched}; do "
             "if [ ! -f $cmd ] || [ ! -x $cmd ]; then "
@@ -1034,7 +816,7 @@ class RemoteStation(Station):
         ).format(
             clearsched=shlex.quote(CLEARSCHED), mansched=shlex.quote(MANSCHED), config=shlex.quote(SYSTEM_CONFIG)
         )
-        return chain_map_from_config(self._read("bash -c " + shlex.quote(script)), self.name)
+        return self._read("bash -c " + shlex.quote(script))
 
     def _clear_and_load(self, commands: List[List[str]]) -> None:
         # One session does it all, so no second connection can fail once the station is empty.
@@ -1098,18 +880,13 @@ def default_output_paths(input1: str, n: int) -> List[str]:
     return [os.path.join(base_dir, f"cosched_out_{i + 1}") for i in range(n)]
 
 
-def sanitize_label(label: str) -> str:
-    """Return a safe filename label derived from an identifier string.
+def file_label(kind: str, host: str, used_labels: Set[str]) -> str:
+    """Return a file name stem for a host's schedule and add it to used_labels.
 
-    Replaces any character outside [A-Za-z0-9_.-] with '_'. The full source
-    identifier is preserved as much as possible so labels from different
-    sources (for example ``user@host`` vs ``host:2222``) remain distinct.
+    Characters outside [A-Za-z0-9_.-] become '_', so a host cannot name a path outside
+    SCHED_DIR. A number is added if another host already has the same label.
     """
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", label)
-
-
-def ensure_unique_label(base_label: str, used_labels: Set[str]) -> str:
-    """Return a label unique within used_labels by appending a numeric suffix."""
+    base_label = "{}_{}".format(kind, re.sub(r"[^A-Za-z0-9_.-]", "_", host))
     candidate = base_label
     suffix = 2
     while candidate in used_labels:
@@ -1122,23 +899,9 @@ def ensure_unique_label(base_label: str, used_labels: Set[str]) -> str:
 def write_raw_schedule(label: str, content: str) -> str:
     """Write raw listsched output to SCHED_DIR/<label>.sched and return the path.
 
-    The label is sanitized to [A-Za-z0-9_.-] to prevent path traversal even
-    when a pre-sanitized label is passed.
-
-    Args:
-        label: A hostname or other identifier used as the filename stem.
-        content: Raw text content to write (listsched stdout).
-
-    Returns:
-        Absolute path of the written file.
-
-    Raises:
-        ValueError: If the sanitized label is empty.
+    label must come from file_label(), which makes it safe to use in a path.
     """
-    safe_label = re.sub(r"[^A-Za-z0-9_.-]", "_", label)
-    if not safe_label:
-        raise ValueError("label must contain at least one valid character")
-    path = os.path.join(SCHED_DIR, "{}.sched".format(safe_label))
+    path = os.path.join(SCHED_DIR, "{}.sched".format(label))
     with _open_for_write(path) as f:
         f.write(content)
     return path
@@ -1278,7 +1041,6 @@ def main(make_station=make_station):
     if args.fetch and args.inputs:
         ap.error("positional inputs are not accepted with --fetch (schedules are fetched automatically)")
 
-    # Parse --sat-priority SAT=PRIORITY entries
     sat_priority_map = {}  # type: Dict[str, int]
     for entry in args.sat_priorities:
         if "=" not in entry:
@@ -1328,54 +1090,35 @@ def main(make_station=make_station):
     # new files private to the running user even in world-writable /tmp.
     os.umask(0o077)
 
+    # The local station, then one per --remote-host in order.
+    hosts = [None] + args.remote_hosts  # type: List[Optional[str]]
     if args.fetch:
-        # Fetch mode: run listsched locally and on each remote host, write raw
-        # output to SCHED_DIR, then use those paths as inputs for scheduling.
         input_paths = []             # type: List[str]
         channel_stations = []        # type: List[Optional[Station]]
         channel_slots = []           # type: List[int]  # 0 = local, k = --remote-host #k
-        n_slots = 1 + len(args.remote_hosts)
+        n_slots = len(hosts)
         used_labels = set()          # type: Set[str]
         failures = 0
 
-        # Local
-        local_label = ensure_unique_label(
-            "local_{}".format(sanitize_label(socket.gethostname())),
-            used_labels,
-        )
-        station = make_station(None, settings)
-        try:
-            content = station.fetch()
-            if not schedule_content_has_passes(content):
-                raise RuntimeError("local schedule fetch returned no pass entries")
-            path = write_raw_schedule(local_label, content)
-            print(f"Fetched local schedule to {path}")
+        stations = [make_station(host, settings) for host in hosts]
+        fetches = in_parallel(lambda station: station.fetch(), stations)
+        for slot, (host, station, fetch) in enumerate(zip(hosts, stations, fetches)):
+            kind = "local" if host is None else "remote"
+            label = file_label(kind, host or socket.gethostname(), used_labels)
+            try:
+                content = fetch.result()
+                if not schedule_content_has_passes(content):
+                    raise RuntimeError("{} schedule fetch returned no pass entries".format(kind))
+                path = write_raw_schedule(label, content)
+            except Exception as e:
+                source = "local schedule" if host is None else "schedule from {}".format(host)
+                print("ERROR fetching {}: {}".format(source, e), file=sys.stderr)
+                failures += 1
+                continue
+            print("Fetched {} schedule{} to {}".format(kind, " from {}".format(host) if host else "", path))
             input_paths.append(path)
             channel_stations.append(station)
-            channel_slots.append(0)
-        except Exception as e:
-            print(f"ERROR fetching local schedule: {e}", file=sys.stderr)
-            failures += 1
-
-        # Remotes
-        for slot, host in enumerate(args.remote_hosts, start=1):
-            label = ensure_unique_label(
-                "remote_{}".format(sanitize_label(host)),
-                used_labels,
-            )
-            station = make_station(host, settings)
-            try:
-                content = station.fetch()
-                if not schedule_content_has_passes(content):
-                    raise RuntimeError("remote schedule fetch returned no pass entries")
-                path = write_raw_schedule(label, content)
-                print(f"Fetched remote schedule from {host} to {path}")
-                input_paths.append(path)
-                channel_stations.append(station)
-                channel_slots.append(slot)
-            except Exception as e:
-                print(f"ERROR fetching schedule from {host}: {e}", file=sys.stderr)
-                failures += 1
+            channel_slots.append(slot)
 
         if not input_paths:
             print("ERROR: no schedules could be fetched; aborting.", file=sys.stderr)
@@ -1387,9 +1130,7 @@ def main(make_station=make_station):
         if not args.inputs:
             ap.error("at least one input file is required (or use --fetch to retrieve schedules automatically)")
         input_paths = args.inputs
-        # Channel 1 is the local station, then one per --remote-host in order. Channels
-        # beyond that have no station and are only written to their output file.
-        hosts = [None] + args.remote_hosts  # type: List[Optional[str]]
+        # Channels beyond the last host have no station and are only written to their output file.
         channel_stations = [
             make_station(hosts[i], settings) if i < len(hosts) else None for i in range(len(input_paths))
         ]
@@ -1406,7 +1147,6 @@ def main(make_station=make_station):
             file=sys.stderr,
         )
 
-    # Parse and merge all input schedules, then deduplicate
     station_passes = []  # type: List[List[Pass]]
     for path in input_paths:
         try:
@@ -1416,7 +1156,6 @@ def main(make_station=make_station):
             sys.exit(1)
     uniq = dedupe_passes([p for passes in station_passes for p in passes])
 
-    # Build per-channel satellite exclusion sets
     global_excl = {s.lower() for s in args.exclude_sats}
     local_excl = {s.lower() for s in args.local_exclude_sats}
     remote_excl = {s.lower() for s in args.remote_exclude_sats}
@@ -1431,7 +1170,6 @@ def main(make_station=make_station):
         for sat, pri in sorted(sat_priority_map.items()):
             print("Satellite priority override: {} -> {}".format(sat, pri))
 
-    # Schedule across N channels
     channels, unscheduled = schedule_n_channels(
         uniq,
         n_channels=n_channels,
@@ -1443,7 +1181,6 @@ def main(make_station=make_station):
         station_passes=station_passes,
     )
 
-    # Apply per-satellite priority overrides to all scheduled passes
     if sat_priority_map:
         for ch in channels:
             for p in ch:
@@ -1451,14 +1188,11 @@ def main(make_station=make_station):
                 if override is not None:
                     p.pri = override
 
-    # Resolve output paths (use supplied --out values, fall back to defaults).
-    # Both follow each channel's source slot (in fetch mode: local first, then
-    # --remote-host order), so a failed fetch never shifts another source's
-    # output onto the wrong path.
+    # Paths follow each channel's source slot, so a failed fetch never shifts another
+    # source's output onto the wrong path.
     default_paths = default_output_paths(input_paths[0], n_slots)
     out_paths = [args.outputs[s] if s < len(args.outputs) else default_paths[s] for s in channel_slots]
 
-    # Write output files
     for i, (ch, path) in enumerate(zip(channels, out_paths), start=1):
         try:
             write_schedule(path, ch)
@@ -1467,7 +1201,6 @@ def main(make_station=make_station):
             sys.exit(1)
         print(f"Wrote {len(ch)} passes to channel {i}: {path}")
 
-    # Write unscheduled passes
     not_sched_path = "/tmp/cosched_not_scheduled"
     try:
         write_schedule(not_sched_path, unscheduled)
@@ -1479,12 +1212,14 @@ def main(make_station=make_station):
     # Prepare every load, which checks its station, before running any. A station that
     # cannot be loaded aborts the run before anything is cleared. Stations with no passes
     # to load are not contacted.
-    loads = []  # type: List[Optional[Load]]
-    for station, ch in zip(channel_stations, channels):
-        if station is None or not ch:
-            loads.append(None)
-            continue
-        load = station.prepare(ch)
+    to_load = [i for i, station in enumerate(channel_stations) if station is not None and channels[i]]
+    checks = in_parallel(lambda i: channel_stations[i].prepare(channels[i]), to_load)
+    loads = {}  # type: Dict[int, Load]
+    for i, check in zip(to_load, checks):
+        station = channel_stations[i]
+        load = loads[i] = check.result()
+        for warning in load.warnings:
+            print("WARNING: {}".format(warning), file=sys.stderr)
         if load.problem is not None and args.dry_run:
             print(
                 "WARNING: dry run: {} cannot be loaded ({}); "
@@ -1497,13 +1232,12 @@ def main(make_station=make_station):
                 file=sys.stderr,
             )
             sys.exit(1)
-        loads.append(load)
 
-    # Load each channel onto its station.
-    for i, (station, ch, load) in enumerate(zip(channel_stations, channels, loads), start=1):
+    for i, (station, ch) in enumerate(zip(channel_stations, channels), start=1):
+        load = loads.get(i - 1)
         if not ch:
             print("Channel {} has no passes; not pushing (station schedule left untouched).".format(i))
-        elif station is None or load is None:
+        elif load is None:
             print(f"No push target configured for channel {i}; skipping push.")
         elif args.dry_run:
             print("DRY RUN channel {}: would clear {} and load:".format(i, station.name))

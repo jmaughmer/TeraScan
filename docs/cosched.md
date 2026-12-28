@@ -46,7 +46,8 @@ cosched.py --fetch [--remote-host user@host] [--remote-host user@host2] [OPTIONS
 In fetch mode, each fetched schedule is written under `/tmp/` with a source-prefixed label
 (`local_<hostname>.sched` for local fetches and `remote_<host>.sched` for remote fetches)
 before being used as an input. If labels would collide, a numeric suffix is appended to keep
-them unique.
+them unique. All stations are fetched from at the same time, and the results are reported in the order
+the stations were given.
 Use `--no-resched` to skip running `resched` before `listsched`. If `resched` is missing or not executable on a host, that host's fetch fails and it does not become a channel, so use `--no-resched` on systems without it. On each host, `resched` and `listsched` run in a single call and share one `--timeout-secs` timeout.
 
 Output paths in fetch mode follow the source each channel came from, not the channel's position after failed fetches are dropped: the first `--out` (or default `cosched_out_1`) is always the local schedule, and each further `--out` (or `cosched_out_2`, `cosched_out_3`, …) matches a `--remote-host` in the order given. For example, with one `--remote-host`, if the local fetch fails, the remote schedule is still written to the second `--out` path (or `cosched_out_2`), never to the local one.
@@ -78,7 +79,7 @@ Output paths in fetch mode follow the source each channel came from, not the cha
 
 `--remote-host` accepts any destination `ssh` accepts: `host`, `user@host`, or a `Host` alias from `~/.ssh/config`. `ssh` does not accept `host:port`; to use a non-default port, key or user, define a `Host` alias in `~/.ssh/config` and pass the alias. SSH runs with `BatchMode=yes`, so key-based login must already work without any prompt, and `LogLevel=ERROR`, so an error says why a connection failed.
 
-Give each station once. Repeating a `--remote-host` value is an argument error (exit `2`), because the second load would clear the first. `cosched.py` compares only the text, so it does not notice two different names for the same station.
+Give each station once. Repeating a `--remote-host` value is an argument error (exit `2`), because the second load would clear the first. `cosched.py` compares only the text, so it does not notice two different names for the same station. In fetch mode `resched` would then run twice at once there.
 
 ## Satellite exclusion
 
@@ -186,7 +187,7 @@ Before any schedule is changed, `cosched.py` checks every station that has passe
 - `/opt/terascan/bin/clearsched` and `/opt/terascan/bin/mansched` exist and are executable.
 - Its chain numbers are read from `system.config` (see [Telemetry-to-chain mapping](#telemetry-to-chain-mapping)). A missing or unusable file is only a warning.
 
-A remote station is checked in one SSH call, so it must also be reachable. If any check fails, the run stops with exit status `1` and no station (local or remote) is cleared. Stations whose channel has no passes to load are not contacted at all.
+The stations are checked at the same time. A remote station is checked in one SSH call, so it must also be reachable. If any check fails, the run stops with exit status `1` and no station (local or remote) is cleared. Stations whose channel has no passes to load are not contacted at all.
 
 With `--dry-run`, a failed check only prints a warning and the plan is shown with the built-in chain numbers, so a dry run also works on a machine without TeraScan.
 
