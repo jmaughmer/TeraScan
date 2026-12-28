@@ -16,9 +16,11 @@ import os
 import random
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -94,10 +96,10 @@ class InMemoryStation:
 
     def prepare(self, passes):
         self.times_prepared += 1
-        commands = self._cosched.mansched_commands(passes, self._chain_map)
-        return self._cosched.Load(
-            commands, self._clear_and_load, "check failed" if self._fail_at == "check" else None
-        )
+        warnings = []
+        commands = self._cosched.mansched_commands(passes, self._chain_map, warnings)
+        problem = "check failed" if self._fail_at == "check" else None
+        return self._cosched.Load(commands, self._clear_and_load, problem, warnings)
 
     def _clear_and_load(self, commands):
         if self._fail_at == "clear":
@@ -553,6 +555,38 @@ class CoschedMainRoutingTests(unittest.TestCase):
         self.assertEqual(len(args[0]), 2)
         self.assertEqual(kwargs["station_passes"], [[shared[0]], [shared[1], remote_only]])
 
+    def test_stations_are_contacted_at_the_same_time_but_reported_in_order(self):
+        def held(function, barrier, delay):
+            def call(*args):
+                barrier.wait(timeout=10)  # raises unless all three stations are contacted together
+                time.sleep(delay)
+                return function(*args)
+
+            return call
+
+        cosched = load_cosched_module()
+        no_ahrpt = {"chain_map": {"nppdb": 1}}
+        stations = make_stations(
+            cosched, "remote-a", "remote-b", local=no_ahrpt, **{"remote-a": no_ahrpt, "remote-b": no_ahrpt}
+        )
+        fetching, checking = threading.Barrier(3), threading.Barrier(3)
+        for station, delay in zip(stations.values(), [0.2, 0.1, 0]):
+            station.fetch = held(station.fetch, fetching, delay)
+            station.prepare = held(station.prepare, checking, delay)
+        channels = [["local-pass"], ["remote-a-pass"], ["remote-b-pass"]]
+
+        result = run_with_stations(
+            cosched, ["--fetch", "--remote-host", "remote-a", "--remote-host", "remote-b"], stations, channels
+        )
+
+        self.assertEqual(result.code, 0, msg=result.err)
+        self.assertEqual(
+            [line.split(" to ")[0] for line in result.out.splitlines() if line.startswith("Fetched")],
+            ["Fetched local schedule", "Fetched remote schedule from remote-a", "Fetched remote schedule from remote-b"],
+        )
+        self.assertEqual(result.err.count("WARNING: no chain mapping for telemetry 'ahrpt'"), 3)
+        self.assertEqual([station.loaded() for station in stations.values()], channels)
+
     def test_repeated_remote_host_is_rejected(self):
         # Regression: both channels were loaded onto the same station, the second one
         # clearing the first one's passes, and the run exited 0.
@@ -957,21 +991,20 @@ class CoschedPushAndIoTests(unittest.TestCase):
     def prepare_remote(self, cosched, passes, returncode=0, stdout="", stderr="", settings=None):
         """Prepare a load on RemoteStation "remote-a" with ssh faked.
 
-        Returns the load, the subprocess.run mock and what was printed to stderr.
+        Returns the load, the run_captured mock and the load's warnings as one string.
         """
         run_mock = Mock(return_value=Mock(returncode=returncode, stdout=stdout, stderr=stderr))
         station = cosched.RemoteStation("remote-a", settings or cosched.StationSettings())
-        err = io.StringIO()
-        with patch.object(cosched, "run_captured", run_mock), redirect_stderr(err):
-            return station.prepare(passes), run_mock, err.getvalue()
+        with patch.object(cosched, "run_captured", run_mock):
+            load = station.prepare(passes)
+        return load, run_mock, "\n".join(load.warnings)
 
     def prepare_local(self, cosched, passes, config=None, missing=()):
         """Prepare a load on LocalStation with a temporary system.config, or none.
 
-        missing lists binaries to report as absent. Returns the load and what was printed
-        to stderr.
+        missing lists binaries to report as absent. Returns the load and its warnings as one
+        string.
         """
-        err = io.StringIO()
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "system.config"
             if config is not None:
@@ -980,10 +1013,9 @@ class CoschedPushAndIoTests(unittest.TestCase):
                 stack.enter_context(patch.object(cosched, "SYSTEM_CONFIG", str(path)))
                 stack.enter_context(patch.object(cosched, "_is_executable", lambda binary: binary not in missing))
                 run_mock = stack.enter_context(patch.object(cosched, "run_captured", Mock()))
-                stack.enter_context(redirect_stderr(err))
                 load = cosched.LocalStation(cosched.StationSettings()).prepare(passes)
         run_mock.assert_not_called()
-        return load, err.getvalue()
+        return load, "\n".join(load.warnings)
 
     def test_local_load_clears_then_runs_mansched_once_per_pass(self):
         cosched = load_cosched_module()
@@ -1144,7 +1176,7 @@ class CoschedPushAndIoTests(unittest.TestCase):
         late = make_pass(cosched, datetime(2099, 1, 1, 12, 20, 0), 120, 1, sat="late")
         zero = make_pass(cosched, datetime(2099, 1, 1, 12, 10, 0), 0, 2, sat="zero")
         early = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 3, sat="early")
-        commands = cosched.mansched_commands([late, zero, early], {"ahrpt": 7})
+        commands = cosched.mansched_commands([late, zero, early], {"ahrpt": 7}, [])
         self.assertEqual(len(commands), 2)
         self.assertIn("satellite=early", commands[0])
         self.assertIn("chain=7", commands[0])
@@ -1153,13 +1185,13 @@ class CoschedPushAndIoTests(unittest.TestCase):
     def test_unknown_telemetry_warns_and_uses_default_chain(self):
         cosched = load_cosched_module()
         scheduled = make_pass(cosched, datetime(2099, 1, 1, 12, 0, 0), 120, 1, sat="metop-3", telem="mystery")
-        err = io.StringIO()
+        warnings = []
 
-        with redirect_stderr(err):
-            commands = cosched.mansched_commands([scheduled], {"ahrpt": 7})
+        commands = cosched.mansched_commands([scheduled], {"ahrpt": 7}, warnings)
 
         self.assertIn("chain={}".format(cosched.DEFAULT_CHAIN), commands[0])
-        self.assertIn("no chain mapping for telemetry 'mystery'", err.getvalue())
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("no chain mapping for telemetry 'mystery'", warnings[0])
 
     def test_ssh_reports_why_a_connection_failed(self):
         # Regression: ssh -q hid the reason, so the error ended in nothing.
@@ -1250,6 +1282,31 @@ class CoschedRunCapturedTests(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 2.5)
             time.sleep(3)
             self.assertFalse(finished.exists())
+
+    @unittest.skipUnless(BASH and hasattr(os, "killpg"), "needs bash and POSIX process groups")
+    def test_ctrl_c_kills_every_command_running_in_parallel(self):
+        # Only the main thread gets Ctrl-C; the commands run in other threads and process groups.
+        code = (
+            "import importlib.util as u, sys; s = u.spec_from_file_location('m', sys.argv[1]);"
+            "m = u.module_from_spec(s); s.loader.exec_module(m);"
+            "m.in_parallel(lambda f: m.run_captured([sys.argv[2], '-c',"
+            " 'touch %s.started; sleep 4; touch %s.finished' % (f, f)], timeout=30), sys.argv[3:])"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            files = [str(Path(tmpdir) / name) for name in ("a", "b")]
+            with subprocess.Popen(
+                [sys.executable, "-B", "-c", code, str(COSCHED_PATH), BASH] + files, stderr=subprocess.PIPE
+            ) as proc:
+                give_up = time.monotonic() + 20
+                while len(os.listdir(tmpdir)) < 2 and time.monotonic() < give_up:
+                    time.sleep(0.05)
+                interrupted = time.monotonic()
+                proc.send_signal(signal.SIGINT)
+                err = proc.communicate(timeout=30)[1]
+            self.assertLess(time.monotonic() - interrupted, 3)
+            self.assertIn(b"KeyboardInterrupt", err)
+            time.sleep(max(0, interrupted + 4.5 - time.monotonic()))
+            self.assertEqual(sorted(os.listdir(tmpdir)), ["a.started", "b.started"])
 
 
 class CoschedDedupeTests(unittest.TestCase):

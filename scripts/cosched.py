@@ -23,8 +23,11 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
-from typing import Callable, List, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
 HEADER = "#  state  pri  satel    telem       date    day    time    durat  post_process"
@@ -48,23 +51,20 @@ _FALLBACK_CHAIN_MAP = {
 }
 
 
-def chain_map_from_config(text: str, station_name: str) -> Dict[str, int]:
+def chain_map_from_config(text: str, station_name: str, warnings: List[str]) -> Dict[str, int]:
     """Return the telemetry-name -> chain-number map in the text of a station's system.config.
 
     Numeric sections (e.g. ``[1]``, ``[2]``) are chains and their telemetry.name is the
-    key, in lowercase. If the text has no usable entries, warns and returns the built-in
-    map instead.
+    key, in lowercase. If the text has no usable entries, adds a warning and returns the
+    built-in map instead.
     """
     chain_map = {}  # type: Dict[str, int]
     cfg = configparser.RawConfigParser()
     try:
         cfg.read_string(text)
     except configparser.Error as exc:
-        print(
-            "WARNING: could not parse {} on {}: {}; using built-in defaults".format(
-                SYSTEM_CONFIG, station_name, exc
-            ),
-            file=sys.stderr,
+        warnings.append(
+            "could not parse {} on {}: {}; using built-in defaults".format(SYSTEM_CONFIG, station_name, exc)
         )
         return _FALLBACK_CHAIN_MAP
     for section in cfg.sections():
@@ -76,11 +76,8 @@ def chain_map_from_config(text: str, station_name: str) -> Dict[str, int]:
         if telem:
             chain_map[telem] = chain
     if not chain_map:
-        print(
-            "WARNING: no telemetry chain map in {} on {}; using built-in defaults".format(
-                SYSTEM_CONFIG, station_name
-            ),
-            file=sys.stderr,
+        warnings.append(
+            "no telemetry chain map in {} on {}; using built-in defaults".format(SYSTEM_CONFIG, station_name)
         )
         return _FALLBACK_CHAIN_MAP
     return chain_map
@@ -537,6 +534,25 @@ class StationSettings:
         self.run_resched = run_resched  # run resched before listsched when fetching
 
 
+_interrupted = threading.Event()  # tells the threads of in_parallel() to give up
+
+
+def in_parallel(function: Callable[[Any], Any], items: List[Any]) -> List[Future]:
+    """Call function on every item at the same time; return the finished futures in item order.
+
+    Ctrl-C reaches only the main thread, so it is passed on to the processes that the
+    other threads are waiting for.
+    """
+    with ThreadPoolExecutor(max_workers=len(items) or 1) as pool:
+        futures = [pool.submit(function, item) for item in items]
+        try:
+            wait(futures)
+        except BaseException:
+            _interrupted.set()
+            raise
+    return futures
+
+
 def run_captured(argv, timeout):
     # type: (List[str], int) -> subprocess.CompletedProcess
     """Run argv and return the finished process with its output as text.
@@ -546,6 +562,7 @@ def run_captured(argv, timeout):
     it then waits, with no limit, for the rest to finish. Bytes that are not UTF-8 are
     kept as \\xNN instead of raising.
     """
+    deadline = time.monotonic() + timeout
     with subprocess.Popen(
         argv,
         stdout=subprocess.PIPE,
@@ -555,7 +572,13 @@ def run_captured(argv, timeout):
         start_new_session=True,  # puts argv in a process group of its own
     ) as proc:
         try:
-            out, err = proc.communicate(timeout=timeout)
+            while True:
+                try:
+                    out, err = proc.communicate(timeout=max(0, min(0.5, deadline - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:  # a later call still returns all the output
+                    if _interrupted.is_set() or time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(argv, timeout)
         except BaseException:  # Ctrl-C no longer reaches the group by itself
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -612,26 +635,23 @@ def _is_executable(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def telemetry_to_chain(telem: str, chain_map: Dict[str, int]) -> int:
+def telemetry_to_chain(telem: str, chain_map: Dict[str, int], warnings: List[str]) -> int:
     """Map telemetry to a TeraScan chain number using a station's chain_map.
 
-    Unknown telemetry falls back to DEFAULT_CHAIN and prints a warning to stderr.
+    Unknown telemetry falls back to DEFAULT_CHAIN and adds a warning.
     """
     key = (telem or "").strip().lower()
     if key not in chain_map:
-        print(
-            "WARNING: no chain mapping for telemetry {!r}; using chain {}".format(telem, DEFAULT_CHAIN),
-            file=sys.stderr,
-        )
+        warnings.append("no chain mapping for telemetry {!r}; using chain {}".format(telem, DEFAULT_CHAIN))
         return DEFAULT_CHAIN
     return chain_map[key]
 
 
-def mansched_commands(passes: List[Pass], chain_map: Dict[str, int]) -> List[List[str]]:
+def mansched_commands(passes: List[Pass], chain_map: Dict[str, int], warnings: List[str]) -> List[List[str]]:
     """Return the mansched calls that load passes, in start-time order.
 
-    chain_map is the telemetry -> chain mapping of the station being loaded.
-    Zero-length passes are left out.
+    chain_map is the telemetry -> chain mapping of the station being loaded. Telemetry it
+    lacks adds a warning. Zero-length passes are left out.
     """
     commands = []  # type: List[List[str]]
     for p in sorted(passes, key=lambda x: x.out_start or x.start):
@@ -643,7 +663,7 @@ def mansched_commands(passes: List[Pass], chain_map: Dict[str, int]) -> List[Lis
             MANSCHED,
             "telemetry={}".format(p.telem),
             "satellite={}".format(p.sat),
-            "chain={}".format(telemetry_to_chain(p.telem, chain_map)),
+            "chain={}".format(telemetry_to_chain(p.telem, chain_map, warnings)),
             "start_date={}".format(start.strftime("%Y/%m/%d")),
             "start_time={}".format(start.strftime("%H:%M:%S")),
             "duration={}".format(seconds_to_mmss(dur_s)),
@@ -664,12 +684,14 @@ class Load:
     commands are the mansched calls run() makes, in order, once the station is cleared.
     problem says why the station cannot be loaded, or is None. A load with a problem
     still lists its commands, using the built-in chain numbers, but refuses to run.
+    warnings are for the operator and do not stop the load.
     """
 
-    def __init__(self, commands, clear_and_load, problem=None):
-        # type: (List[List[str]], Callable[[List[List[str]]], None], Optional[str]) -> None
+    def __init__(self, commands, clear_and_load, problem=None, warnings=()):
+        # type: (List[List[str]], Callable[[List[List[str]]], None], Optional[str], Sequence[str]) -> None
         self.commands = commands
         self.problem = problem
+        self.warnings = warnings
         self._clear_and_load = clear_and_load
 
     def run(self) -> None:
@@ -687,7 +709,7 @@ class Station:
     """A TeraScan host whose pass schedule can be fetched and replaced.
 
     fetch() and prepare() change no schedule; only running the Load that prepare()
-    returns does.
+    returns does. They print nothing, so several stations can be contacted at once.
     """
 
     def __init__(self, name: str, settings: StationSettings):
@@ -701,15 +723,16 @@ class Station:
     def prepare(self, passes: List[Pass]) -> Load:
         """Check the station and return the load that would replace its schedule with passes."""
         problem = None  # type: Optional[str]
+        warnings = []  # type: List[str]
         try:
-            chain_map = self._check()
+            chain_map = chain_map_from_config(self._check(), self.name, warnings)
         except RuntimeError as exc:
             problem = str(exc)
             chain_map = _FALLBACK_CHAIN_MAP
-        return Load(mansched_commands(passes, chain_map), self._clear_and_load, problem)
+        return Load(mansched_commands(passes, chain_map, warnings), self._clear_and_load, problem, warnings)
 
-    def _check(self) -> Dict[str, int]:
-        """Confirm the station can be loaded and return its telemetry -> chain map.
+    def _check(self) -> str:
+        """Confirm the station can be loaded and return the text of its system.config, if any.
 
         Changes nothing. Raises RuntimeError if the station cannot be reached or lacks
         clearsched or mansched.
@@ -740,16 +763,15 @@ class LocalStation(Station):
         cmd += shlex.quote(LISTSCHED)
         return _read_output(["bash", "-c", cmd], self._settings.timeout_secs, "listsched")
 
-    def _check(self) -> Dict[str, int]:
+    def _check(self) -> str:
         for path in (CLEARSCHED, MANSCHED):
             if not _is_executable(path):
                 raise RuntimeError("Command not found or not executable: {}".format(path))
         try:
             with open(SYSTEM_CONFIG, "r", encoding="utf-8", errors="ignore") as f:
-                config = f.read()
+                return f.read()
         except OSError:
-            config = ""  # as for a remote station: warn and use the built-in chain numbers
-        return chain_map_from_config(config, self.name)
+            return ""  # as for a remote station: warn and use the built-in chain numbers
 
     def _clear_and_load(self, commands: List[List[str]]) -> None:
         timeout = self._settings.timeout_secs
@@ -784,7 +806,7 @@ class RemoteStation(Station):
         script += shlex.quote(LISTSCHED)
         return self._read("bash -lc " + shlex.quote(script))
 
-    def _check(self) -> Dict[str, int]:
+    def _check(self) -> str:
         script = (
             "for cmd in {clearsched} {mansched}; do "
             "if [ ! -f $cmd ] || [ ! -x $cmd ]; then "
@@ -794,7 +816,7 @@ class RemoteStation(Station):
         ).format(
             clearsched=shlex.quote(CLEARSCHED), mansched=shlex.quote(MANSCHED), config=shlex.quote(SYSTEM_CONFIG)
         )
-        return chain_map_from_config(self._read("bash -c " + shlex.quote(script)), self.name)
+        return self._read("bash -c " + shlex.quote(script))
 
     def _clear_and_load(self, commands: List[List[str]]) -> None:
         # One session does it all, so no second connection can fail once the station is empty.
@@ -1078,12 +1100,13 @@ def main(make_station=make_station):
         used_labels = set()          # type: Set[str]
         failures = 0
 
-        for slot, host in enumerate(hosts):
+        stations = [make_station(host, settings) for host in hosts]
+        fetches = in_parallel(lambda station: station.fetch(), stations)
+        for slot, (host, station, fetch) in enumerate(zip(hosts, stations, fetches)):
             kind = "local" if host is None else "remote"
             label = file_label(kind, host or socket.gethostname(), used_labels)
-            station = make_station(host, settings)
             try:
-                content = station.fetch()
+                content = fetch.result()
                 if not schedule_content_has_passes(content):
                     raise RuntimeError("{} schedule fetch returned no pass entries".format(kind))
                 path = write_raw_schedule(label, content)
@@ -1189,12 +1212,14 @@ def main(make_station=make_station):
     # Prepare every load, which checks its station, before running any. A station that
     # cannot be loaded aborts the run before anything is cleared. Stations with no passes
     # to load are not contacted.
-    loads = []  # type: List[Optional[Load]]
-    for station, ch in zip(channel_stations, channels):
-        if station is None or not ch:
-            loads.append(None)
-            continue
-        load = station.prepare(ch)
+    to_load = [i for i, station in enumerate(channel_stations) if station is not None and channels[i]]
+    checks = in_parallel(lambda i: channel_stations[i].prepare(channels[i]), to_load)
+    loads = {}  # type: Dict[int, Load]
+    for i, check in zip(to_load, checks):
+        station = channel_stations[i]
+        load = loads[i] = check.result()
+        for warning in load.warnings:
+            print("WARNING: {}".format(warning), file=sys.stderr)
         if load.problem is not None and args.dry_run:
             print(
                 "WARNING: dry run: {} cannot be loaded ({}); "
@@ -1207,12 +1232,12 @@ def main(make_station=make_station):
                 file=sys.stderr,
             )
             sys.exit(1)
-        loads.append(load)
 
-    for i, (station, ch, load) in enumerate(zip(channel_stations, channels, loads), start=1):
+    for i, (station, ch) in enumerate(zip(channel_stations, channels), start=1):
+        load = loads.get(i - 1)
         if not ch:
             print("Channel {} has no passes; not pushing (station schedule left untouched).".format(i))
-        elif station is None or load is None:
+        elif load is None:
             print(f"No push target configured for channel {i}; skipping push.")
         elif args.dry_run:
             print("DRY RUN channel {}: would clear {} and load:".format(i, station.name))
